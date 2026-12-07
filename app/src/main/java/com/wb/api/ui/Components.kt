@@ -1,6 +1,15 @@
 package com.wb.api.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -30,6 +39,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -53,6 +63,8 @@ import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import kotlinx.coroutines.launch
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -76,6 +88,7 @@ import top.yukonga.miuix.kmp.icon.extended.ExpandMore
 import top.yukonga.miuix.kmp.icon.extended.Info
 import top.yukonga.miuix.kmp.icon.extended.Refresh
 import top.yukonga.miuix.kmp.icon.extended.Reset
+import top.yukonga.miuix.kmp.icon.extended.Timer
 import com.wb.api.upstream.Up
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -1023,5 +1036,129 @@ private fun SaveBarAction(
         horizontalArrangement = Arrangement.Center,
     ) {
         Text(label, style = MiuixTheme.textStyles.button, color = tint, maxLines = 1)
+    }
+}
+
+
+// ============================================================
+// 模型检测按钮（模型页每行右侧）
+// ============================================================
+
+private enum class ProbePhase { IDLE, RUNNING, OK, FAIL }
+
+private fun probePhase(s: ModelProbeUi?): ProbePhase = when {
+    s == null || (s.ok == null && !s.running) -> ProbePhase.IDLE
+    s.running -> ProbePhase.RUNNING
+    s.ok == true -> ProbePhase.OK
+    else -> ProbePhase.FAIL
+}
+
+/** 延迟阈值：1.5s 内绿、4s 内黄、更慢红 —— 对齐「体感等待」，不假装是百分位统计。 */
+@Composable
+private fun probeColor(ms: Long): Color = when {
+    ms <= 1500 -> WbPalette.ok
+    ms <= 4000 -> WbPalette.warn
+    else -> WbPalette.danger
+}
+
+private fun fmtProbeMs(ms: Long): String = when {
+    ms <= 0 -> "—"
+    ms < 10_000 -> "${ms}ms"
+    else -> "${(ms + 500) / 1000}s"
+}
+
+/**
+ * 模型「检测」按钮：空闲是一枚计时图标胶囊，点击后原地转圈，结束显示首 token 延迟或「失败」。
+ *
+ * 两个刻意的设计：
+ *  - **槽位宽度写死**（[compact] 50dp / 单列 64dp）。结果文案与空闲图标宽度不同，若让容器跟
+ *    内容自适应，每次状态切换都会把同一行里的模型名重新排版（文字跳动）；固定槽位 + 内部
+ *    淡入缩放，外部布局完全不动。
+ *  - **运行中不可点**（`wbPress(enabled = false)`）：检测是真实上游请求，连点会把同一模型
+ *    打成并发尖峰，也让「结果」在两次请求之间闪烁。
+ */
+@Composable
+fun WbProbeChip(
+    state: ModelProbeUi?,
+    compact: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val animOn = LocalWbAnimations.current
+    val phase = probePhase(state)
+    val tint = when (phase) {
+        ProbePhase.OK -> probeColor(state?.ttfbMs ?: 0)
+        ProbePhase.FAIL -> WbPalette.danger
+        else -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+    }
+    val label = when (phase) {
+        ProbePhase.RUNNING -> "正在检测该模型"
+        ProbePhase.OK -> "首 token ${state?.ttfbMs ?: 0} 毫秒，点击查看明细"
+        ProbePhase.FAIL -> "检测失败，点击查看原因"
+        ProbePhase.IDLE -> "检测该模型能否使用"
+    }
+    Box(
+        modifier
+            // 宽高只给下限、上限留余量：系统字号放大（1.3/2.0）时文案不会被裁掉。
+            // 上限是为了不让它把模型名挤没 —— 单列最多 92dp，双列最多 78dp。
+            .widthIn(min = if (compact) 50.dp else 64.dp, max = if (compact) 78.dp else 92.dp)
+            .heightIn(min = if (compact) 26.dp else 28.dp)
+            .animateContentSize(animationSpec = tween(if (LocalWbAnimations.current) 160 else 0))
+            .clip(RoundedCornerShape(50))
+            .background(tint.copy(alpha = if (phase == ProbePhase.OK || phase == ProbePhase.FAIL) 0.16f else 0.10f))
+            .semantics { contentDescription = label }
+            .wbPress(enabled = phase != ProbePhase.RUNNING, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        AnimatedContent(
+            targetState = phase,
+            transitionSpec = {
+                if (!animOn) EnterTransition.None togetherWith ExitTransition.None
+                else (fadeIn(tween(150)) + scaleIn(initialScale = 0.86f, animationSpec = tween(150))) togetherWith
+                    (fadeOut(tween(110)) + scaleOut(targetScale = 0.86f, animationSpec = tween(110)))
+            },
+            label = "probeChip",
+        ) { p ->
+            when (p) {
+                ProbePhase.IDLE -> Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Icon(MiuixIcons.Timer, contentDescription = null, tint = tint, modifier = Modifier.size(13.dp))
+                    if (!compact) Text("检测", style = MiuixTheme.textStyles.footnote2, color = tint, maxLines = 1)
+                }
+                ProbePhase.RUNNING -> {
+                    // 动画只在运行期存在：状态落到结果后不再留一个常驻的帧循环。
+                    val angle = if (animOn) {
+                        val t = rememberInfiniteTransition(label = "probeSpin")
+                        val a by t.animateFloat(
+                            initialValue = 0f,
+                            targetValue = 360f,
+                            animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing)),
+                            label = "probeAngle",
+                        )
+                        a
+                    } else 0f
+                    Icon(
+                        MiuixIcons.Refresh,
+                        contentDescription = null,
+                        tint = tint,
+                        modifier = Modifier.size(14.dp).graphicsLayer { rotationZ = angle },
+                    )
+                }
+                ProbePhase.OK -> Text(
+                    fmtProbeMs(state?.ttfbMs ?: 0),
+                    style = MiuixTheme.textStyles.footnote2,
+                    color = tint,
+                    maxLines = 1,
+                )
+                ProbePhase.FAIL -> Text(
+                    "失败",
+                    style = MiuixTheme.textStyles.footnote2,
+                    color = tint,
+                    maxLines = 1,
+                )
+            }
+        }
     }
 }

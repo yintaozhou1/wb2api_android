@@ -20,6 +20,7 @@ import com.wb.api.scheduler.Scheduler
 import com.wb.api.server.CreditsService
 import com.wb.api.server.GrowthService
 import com.wb.api.server.ModelService
+import com.wb.api.server.ModelProbe
 import com.wb.api.overlay.AddressOverlay
 import com.wb.api.service.GatewayService
 import com.wb.api.upstream.DeviceAuth
@@ -62,6 +63,21 @@ data class Overview(
 ) {
     val hasAccounts: Boolean get() = counts.total > 0
 }
+
+/**
+ * 单个模型的检测状态（模型页右侧「检测」按钮）。
+ *
+ * 放在 VM 而不是 `remember`：检测要发一次真实上游请求（秒级），用户很可能切走页面再回来；
+ * 状态跟着 ViewModel 走，回来时能看到结果，也不会因为重组把 running 状态丢掉。
+ */
+@androidx.compose.runtime.Immutable
+data class ModelProbeUi(
+    val running: Boolean = false,
+    val ok: Boolean? = null,
+    val ttfbMs: Long = 0,
+    /** 成功 = 明细（首 token 延迟 · 账号）；失败 = 原因。直接给用户看。 */
+    val detail: String = "",
+)
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -383,6 +399,58 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 toast("已加载 ${list.size} 个模型")
             }
         }
+    }
+
+    /** 模型检测状态：key = 模型 id（`cn:xxx` / `global:xxx`）。 */
+    private val _modelProbes = MutableStateFlow<Map<String, ModelProbeUi>>(emptyMap())
+    val modelProbes: StateFlow<Map<String, ModelProbeUi>> = _modelProbes
+
+    /** 同时在跑的检测数：检测是真实上游请求，不设上限会被「连点一排」打成尖峰。 */
+    private val probeInFlight = java.util.concurrent.atomic.AtomicInteger(0)
+    private val maxConcurrentProbes = 2
+
+    /**
+     * 检测单个模型：发一次最小流式对话，量首 token 延迟或给出失败原因。
+     *
+     * 失败**不**写池状态（检测是合成请求，不能因为测试把账号罚了），原因只落日志 + 卡片。
+     */
+    fun probeModel(m: ModelInfo) {
+        val key = m.id
+        if (key.isBlank()) return
+        if (_modelProbes.value[key]?.running == true) return
+        if (probeInFlight.get() >= maxConcurrentProbes) {
+            toast("同时最多检测 $maxConcurrentProbes 个模型，请稍候")
+            return
+        }
+        probeInFlight.incrementAndGet()
+        _modelProbes.value = _modelProbes.value + (key to ModelProbeUi(running = true))
+        viewModelScope.launch {
+            try {
+                val r = try {
+                    ModelProbe.probe(m.realm, m.model.ifBlank { key.removePrefix("cn:").removePrefix("global:") })
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    // 取消必须原样抛（吞掉会让「页面已销毁」也写成一次失败结果，且计数靠侥幸归位）。
+                    throw e
+                } catch (e: Throwable) {
+                    ModelProbe.Result(false, detail = "检测异常：${e.message ?: e.javaClass.simpleName}")
+                }
+                _modelProbes.value = _modelProbes.value +
+                    (key to ModelProbeUi(running = false, ok = r.ok, ttfbMs = r.ttfbMs, detail = r.detail))
+                LogBus.log(
+                    if (r.ok) "[probe] ${m.id} 首 token ${r.ttfbMs}ms（${r.account}）"
+                    else "[probe] ${m.id} 失败：${r.detail}",
+                )
+            } finally {
+                // 计数必须在 finally：任何提前退出（取消/异常）都不能让「最多 N 个」永久锁死。
+                probeInFlight.decrementAndGet()
+            }
+        }
+    }
+
+    /** 清除某模型的检测结果（长按 / 再次检测前的手动重置用）。 */
+    fun clearModelProbe(key: String) {
+        if (_modelProbes.value[key]?.running == true) return
+        _modelProbes.value = _modelProbes.value - key
     }
 
     /** 成长任务：扫描全部账号（报名 + 领奖），结果写日志并 toast 摘要。 */

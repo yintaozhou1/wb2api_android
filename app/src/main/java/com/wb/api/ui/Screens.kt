@@ -1127,6 +1127,18 @@ fun ModelsScreen(
     // 界面上完全看不出变化 —— 用户会以为「刷新按钮没反应」。给一次可感知的过场，
     // 是对「我点了、它做了事」的明确回应；同时不用假造数据、不改变任何真实状态。
     val pulse = vm.modelsPulse.collectAsStateWithLifecycle().value
+    // 检测状态跟着 ViewModel 走（结果跨页面保留）；只在模型页收集 → 其它页不因检测重组。
+    val probes by vm.modelProbes.collectAsStateWithLifecycle()
+    var probeDetail by remember { mutableStateOf<ModelInfo?>(null) }
+    // 点击语义：未检测 → 开始检测；已有结果 → 打开明细（明细里可「重新检测」）；运行中 → 忽略。
+    fun onProbe(m: ModelInfo) {
+        val st = probes[m.id]
+        when {
+            st?.running == true -> Unit
+            st == null || st.ok == null -> vm.probeModel(m)
+            else -> probeDetail = m
+        }
+    }
     val listAlpha = remember { androidx.compose.animation.core.Animatable(1f) }
     val listShift = remember { androidx.compose.animation.core.Animatable(0f) }
     LaunchedEffect(pulse) {
@@ -1222,7 +1234,9 @@ fun ModelsScreen(
                 verticalArrangement = Arrangement.spacedBy(WbD.gap),
                 horizontalArrangement = Arrangement.spacedBy(WbD.gap),
             ) {
-                gridItems(processed, key = { it.id }) { m -> ModelCard(m, compact = true) }
+                gridItems(processed, key = { it.id }) { m ->
+                    ModelCard(m, compact = true, probe = probes[m.id], onProbe = { onProbe(m) })
+                }
             }
             else -> LazyColumn(
                 modifier = Modifier.fillMaxSize(),
@@ -1232,7 +1246,32 @@ fun ModelsScreen(
                 ),
                 verticalArrangement = Arrangement.spacedBy(WbD.gap),
             ) {
-                items(processed, key = { it.id }) { m -> ModelCard(m, compact = false) }
+                items(processed, key = { it.id }) { m ->
+                    ModelCard(m, compact = false, probe = probes[m.id], onProbe = { onProbe(m) })
+                }
+            }
+        }
+    }
+
+    // 检测明细：成功给「首 token · 账号」，失败给原因（上游原文也会带出来）。
+    // 用 OverlayDialog 而不是 Toast：错误原因常常超过一行，Toast 看不全也复制不了。
+    probeDetail?.let { m ->
+        val st = probes[m.id]
+        OverlayDialog(
+            show = true,
+            title = "检测结果 · ${m.name.ifBlank { m.model.ifBlank { m.id } }}",
+            summary = st?.detail.orEmpty().ifBlank { "—" },
+            onDismissRequest = { probeDetail = null },
+        ) {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(WbD.gapS)) {
+                WbButton(
+                    "重新检测",
+                    onClick = { probeDetail = null; vm.probeModel(m) },
+                    modifier = Modifier.fillMaxWidth(),
+                    variant = WbButtonVariant.Tonal,
+                    icon = MiuixIcons.Refresh,
+                )
+                WbTextButton("关闭", onClick = { probeDetail = null }, modifier = Modifier.fillMaxWidth())
             }
         }
     }
@@ -1240,7 +1279,7 @@ fun ModelsScreen(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ModelCard(m: ModelInfo, compact: Boolean) {
+private fun ModelCard(m: ModelInfo, compact: Boolean, probe: ModelProbeUi?, onProbe: () -> Unit) {
     val realmColor = if (m.realm == "global") WbPalette.info else MiuixTheme.colorScheme.primary
     WbSection {
         Column(Modifier.padding(if (compact) WbD.gap else WbD.cardPad), verticalArrangement = Arrangement.spacedBy(WbD.gapS)) {
@@ -1256,6 +1295,9 @@ private fun ModelCard(m: ModelInfo, compact: Boolean) {
                     WbHSpace(WbD.gapS)
                     WbPill(if (m.realm == "global") "GLOBAL" else "CN", realmColor)
                 }
+                // 检测按钮固定在行尾：槽位宽度写死，状态切换不会把模型名挤来挤去。
+                WbHSpace(WbD.gapS)
+                WbProbeChip(probe, compact = compact, onClick = onProbe)
             }
             if (compact) {
                 WbTag(if (m.realm == "global") "GLOBAL" else "CN", realmColor)
