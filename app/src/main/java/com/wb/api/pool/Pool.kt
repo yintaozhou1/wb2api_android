@@ -79,6 +79,13 @@ data class PoolCounts(
     val total: Int, val healthy: Int, val cooling: Int, val disabled: Int, val inFlightFull: Int,
     /** 其中「暂停选号」的数量（已计入 [disabled]，对齐上游 /status 口径）。 */
     val paused: Int = 0,
+    /**
+     * 凭证确定不可用（无 AT 且无 RT / AT 与 RT 都过期）的数量。
+     *
+     * 单独分桶而不并进 [disabled]：「已禁用」是用户的意图或风控处置，「凭证死」是必须
+     * 重新登录才能修好的事实，两者在面板上的处置完全不同。判据与 `pick` 的过滤一致。
+     */
+    val dead: Int = 0,
 )
 
 /** 全池「模型级阻塞」画像 —— **本端自造**的上报结构（上游 Go 无同名类型，其判定散在 handler 内）。 */
@@ -108,6 +115,13 @@ class AccountPool(
     private val store: Store,
     private val cfg: () -> GatewayConfig,
 ) {
+    /** EWMA 平滑系数：新样本占 30%（约 10 个样本后旧值影响 <3%）。 */
+    private val LATENCY_ALPHA = 0.3
+    /** 参考基线下限（ms）：全员都很快时中位数趋近 0，会让乘数失真。 */
+    private val LATENCY_REF_MIN_MS = 1500.0
+    /** 延迟乘数下限：慢号最多被压到原权重的 15%（保底 + 让它仍有机会刷新样本）。 */
+    private val LATENCY_WEIGHT_FLOOR = 0.15
+
     private val inFlight = ConcurrentHashMap<String, AtomicInteger>()
     private val sticky = ConcurrentHashMap<String, StickyBind>()
 
@@ -145,6 +159,11 @@ class AccountPool(
      *  - 不做这一步的话，用户必须手工逐个「启用」，等于把误判的代价永久留在设备上。
      */
     private fun recoverChannelBlocked() {
+        // **只能跑一次**：这条修复针对「1.6.4 及更早」把渠道校验误判成封禁留下的脏状态。
+        // 每次 reload 都跑（原实现）意味着：此后任何真被封禁（11140）的号，只要进程 reload
+        // 一次（保活、面板操作、定时任务都会触发）就被静默解禁 —— 池子看起来「恢复了」，
+        // 实际每轮请求都白撞一次上游，且被拦的号永远留在候选池里。
+        if (!store.claimMigration("recover-channel-blocked-v1")) return
         var n = 0
         for (a in store.auths()) {
             val s = store.stateOf(a.uid)
@@ -237,6 +256,13 @@ class AccountPool(
             store.stateOf(a.uid).rate_limited_models.none { it.model == model && it.until > now() }
         }
         if (usable.isEmpty()) return null
+        // 延迟感知（对齐上游 PR #307）：参考基线取**本批候选的中位 EWMA**，而不是固定值。
+        // 固定基线踩过坑：上游整体排队变慢时，把「全员一起慢」误判成「某个号慢」，越罚越偏。
+        // 中位数做分母后，「全员慢 → 比值不变 → 不降权」「个别慢 → 比值拉开 → 降权」。
+        val latencySamples = usable.map { a -> store.stateOf(a.uid).latency_ewma }
+            .filter { it > 0 }.sorted()
+        val latencyRef = if (latencySamples.isEmpty()) 0.0
+        else maxOf(latencySamples[latencySamples.size / 2], LATENCY_REF_MIN_MS)
         // 最早到期优先 + 闲置加权
         val scored = usable.map { a ->
             val s = store.stateOf(a.uid)
@@ -260,7 +286,11 @@ class AccountPool(
             ) {
                 EXPIRING_VIRTUAL_SLOTS
             } else 1.0
-            a to (idleWeight * expireBoost)
+            // 延迟乘数：1/(1+ewma/ref)，下限 0.15（慢号仍保留少量流量，才有机会刷新 EWMA 证明自己）。
+            // **临期号豁免**：积分过期是确定性损失，响应慢只是体验问题（与上游同口径）。
+            val latencyMul = if (latencyRef <= 0 || s.latency_ewma <= 0 || expireBoost > 1.0) 1.0
+            else (1.0 / (1.0 + s.latency_ewma / latencyRef)).coerceAtLeast(LATENCY_WEIGHT_FLOOR)
+            a to (idleWeight * expireBoost * latencyMul)
         }
         var total = scored.sumOf { it.second }
         var r = Math.random() * total
@@ -277,29 +307,75 @@ class AccountPool(
      *
      * 判据顺序**必须与 [pick] 一致**，否则「选不到」与「归到哪一类」会自相矛盾。
      */
-    fun pickBreakdown(realm: String, model: String, tried: Set<String>): String {
+    /**
+     * 选号失败的成因拆解（字段版）。
+     *
+     * 之所以从「拼好的字符串」改成数据类：503 的**处置**要按成因分叉 —— 全池在途占满时
+     * 号是好的，该回 429 + Retry-After（标准「过载」语义）；其它成因仍是 503。
+     * 只靠字符串就得回头正则解析，那是把判据藏进文案。
+     */
+    data class PickBreakdown(
+        val total: Int = 0,
+        val healthy: Int = 0,
+        val tried: Int = 0,
+        val disabled: Int = 0,
+        val paused: Int = 0,
+        val dead: Int = 0,
+        val cooling: Int = 0,
+        val inFlightFull: Int = 0,
+        val modelBlocked: Int = 0,
+        val waf: Boolean = false,
+    ) {
+        /** 日志 / gateway_hint 里的一行摘要。 */
+        val compact: String
+            get() = buildString {
+                append("total=").append(total).append(" healthy=").append(healthy)
+                append(" tried=").append(tried).append(" disabled=").append(disabled)
+                append(" paused=").append(paused).append(" dead=").append(dead)
+                append(" cooling=").append(cooling).append(" in_flight_full=").append(inFlightFull)
+                append(" model_blocked=").append(modelBlocked)
+                if (waf) append(" waf=1")
+            }
+
+        /**
+         * 只是「在途名额占满」：没有任何别的拦路成因（对齐上游 `onlyInFlightFull`）。
+         *
+         * `tried` 不参与判定：本轮已试过的号同样是「正在忙」，不该把结论拉回「没有可用账号」。
+         */
+        val onlyInFlightFull: Boolean
+            get() = inFlightFull > 0 && healthy == 0 && cooling == 0 && paused == 0 &&
+                disabled == 0 && dead == 0 && modelBlocked == 0
+    }
+
+    fun pickBreakdown(realm: String, model: String, tried: Set<String>): PickBreakdown {
         val t = now()
         val max = realmMaxInFlight(realm)
-        var total = 0; var ok = 0; var triedN = 0; var disabled = 0; var paused = 0
-        var dead = 0; var coolingN = 0; var full = 0; var modelBlocked = 0
+        var n = PickBreakdown(waf = wafActive(realm))
         store.auths().forEach { a ->
             if (a.realm != realm) return@forEach
-            total++
             val s = store.stateOf(a.uid)
-            when {
-                a.uid in tried -> triedN++
-                s.disabled -> disabled++
-                s.paused -> paused++
-                credentialDead(a) -> dead++
-                cooling(s) -> coolingN++
-                inFlightOf(a.uid) >= max -> full++
-                s.rate_limited_models.any { it.model == model && it.until > t } -> modelBlocked++
-                else -> ok++
+            // 分类必须与「本轮已试过」**正交**：tried 只是附加维度，不是互斥桶。
+            // 旧实现把 `a.uid in tried` 放在第一位，于是
+            //  ① 全池在途占满（所有号都试过一轮）时 onlyInFlightFull 恒 false → 429 pool_busy
+            //     分支不可达，用户看到「没有可用账号」而不是「都忙，稍等」；
+            //  ② hint 里 cooling/disabled 全是 0（明明有 5 个号在冷却），排障方向被带偏。
+            val wasTried = a.uid in tried
+            var nn = n.copy(total = n.total + 1)
+            if (wasTried) nn = nn.copy(tried = nn.tried + 1)
+            n = when {
+                s.disabled -> nn.copy(disabled = nn.disabled + 1)
+                s.paused -> nn.copy(paused = nn.paused + 1)
+                credentialDead(a) -> nn.copy(dead = nn.dead + 1)
+                cooling(s) -> nn.copy(cooling = nn.cooling + 1)
+                inFlightOf(a.uid) >= max -> nn.copy(inFlightFull = nn.inFlightFull + 1)
+                s.rate_limited_models.any { it.model == model && it.until > t } ->
+                    nn.copy(modelBlocked = nn.modelBlocked + 1)
+                // healthy 只算**本轮还能被选中**的号：tried 的号 pick 不会再给，
+                // 计进 healthy 会让 onlyInFlightFull 一起失效。
+                else -> if (wasTried) nn else nn.copy(healthy = nn.healthy + 1)
             }
         }
-        return "total=$total healthy=$ok tried=$triedN disabled=$disabled paused=$paused " +
-            "dead=$dead cooling=$coolingN in_flight_full=$full model_blocked=$modelBlocked" +
-            (if (wafActive(realm)) " waf=1" else "")
+        return n
     }
 
     /**
@@ -337,9 +413,16 @@ class AccountPool(
         val prompt = promptTokens.coerceAtLeast(0)
         // 命中的缓存 token 不能超过输入 token（避免个别上游回包异常把命中率抬到 >100%）。
         val cached = cachedTokens.coerceIn(0, prompt)
+        // 首字节 EWMA（延迟感知选号的唯一数据源）：非流式 ttfb=0 不采样 —— 那时 ttfb 其实是
+        // 全部生成耗时，量纲不同，混进来会把「长回答的号」误判成「慢号」。
+        val ewma = if (ttfbMs > 0) {
+            if (s.latency_ewma > 0) (1 - LATENCY_ALPHA) * s.latency_ewma + LATENCY_ALPHA * ttfbMs
+            else ttfbMs.toDouble()
+        } else s.latency_ewma
         store.putState(s.copy(
             success_count = s.success_count + 1,
             last_used_at = now(),
+            latency_ewma = ewma,
             // 成功是「账号已恢复」的最强证据（对齐 Go NoteSuccess）：把全部**运行态**失败
             // 计数与截止一并清零 —— 熔断的连续失败计数与触发次数及其截止、连败降权计数与
             // 截止、软限流连续计数。漏清 soft_streak 会让账号一生中每次零星 429 都累加、
@@ -802,7 +885,7 @@ class AccountPool(
 
     fun counts(): PoolCounts {
         val all = store.auths()
-        var healthy = 0; var cooling = 0; var disabled = 0; var full = 0; var paused = 0
+        var healthy = 0; var cooling = 0; var disabled = 0; var full = 0; var paused = 0; var dead = 0
         all.forEach { a ->
             val s = store.stateOf(a.uid)
             when {
@@ -811,12 +894,15 @@ class AccountPool(
                     disabled++
                     if (s.paused) paused++
                 }
+                // 凭证死 = 必然不可能服务（pick 直接过滤），计进 healthy 会让 /status 与
+                // servableNow 一起说谎：面板显示「健康 3」而 3 个号全要重新登录。
+                credentialDead(a) -> dead++
                 cooling(s) -> cooling++
                 inFlightOf(a.uid) >= realmMaxInFlight(a.realm) -> full++
                 else -> healthy++
             }
         }
-        return PoolCounts(all.size, healthy, cooling, disabled, full, paused)
+        return PoolCounts(all.size, healthy, cooling, disabled, full, paused, dead)
     }
 
     /**
@@ -831,7 +917,8 @@ class AccountPool(
         val t = now()
         return store.auths().any { a ->
             val s = store.stateOf(a.uid)
-            !s.disabled && !s.paused && !(s.cool_kind == "hard_credit" && s.cool_until > t)
+            !s.disabled && !s.paused && !credentialDead(a) &&
+                !(s.cool_kind == "hard_credit" && s.cool_until > t)
         }
     }
 
@@ -847,7 +934,8 @@ class AccountPool(
         return store.auths().any { a ->
             a.realm == realm && run {
                 val s = store.stateOf(a.uid)
-                !s.disabled && !s.paused && !(s.cool_kind == "hard_credit" && s.cool_until > t)
+                !s.disabled && !s.paused && !credentialDead(a) &&
+                    !(s.cool_kind == "hard_credit" && s.cool_until > t)
             }
         }
     }

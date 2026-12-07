@@ -185,6 +185,24 @@ class Store(private val context: Context) {
         return state
     }
 
+    /**
+     * 一次性迁移标记：**首次**调用返回 true 并落地一个空文件，之后恒 false。
+     *
+     * 为什么用文件而不是 config 字段：这类标记与用户偏好无关，而 config.json 可以被用户
+     * 导出/导入 —— 跟着配置走的话，「导入一份旧配置」会把已经做过的迁移重新触发一遍
+     * （最坏情况是把真被封禁的号再解禁一次）。写失败时返回 false（宁可不跑，也不重复跑）。
+     */
+    @Synchronized
+    fun claimMigration(name: String): Boolean {
+        val f = File(File(root, "migrations"), name)
+        if (f.exists()) return false
+        return runCatching {
+            f.parentFile?.mkdirs()
+            f.writeText(System.currentTimeMillis().toString())
+            true
+        }.getOrDefault(false)
+    }
+
     fun stateOf(uid: String): AccountState =
         stateCache.getOrPut(uid) { state.accounts[uid] ?: AccountState(uid = uid) }
 

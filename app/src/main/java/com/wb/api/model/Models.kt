@@ -72,6 +72,14 @@ data class AccountState(
     val last_used_at: Long = 0,
     val last_checkin_at: Long = 0,
     val last_balance_at: Long = 0,
+    /**
+     * 首字节耗时的指数加权平均（ms，0 = 尚无样本）。
+     *
+     * 只由**流式成功**请求喂（非流式的 ttfb 实为全部生成耗时，量纲不同）。选号时按
+     * 「本批候选的中位 EWMA」为参考做乘性降权 —— 见 `AccountPool.pick`。
+     * 落盘保存：重启后不必从零学习。
+     */
+    val latency_ewma: Double = 0.0,
     val model_costs: Map<String, Double> = emptyMap(),
     val rate_limited_models: List<ModelLimit> = emptyList(),
     val token_usage: TokenUsage = TokenUsage(),
