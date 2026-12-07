@@ -60,13 +60,13 @@ object Up {
     const val UA_IDE = "CodeBuddyIDE/4.12.0 CodeBuddy/4.12.0"
 
     /**
-     * 出站 WorkBuddy 客户端版本 —— 对齐新上游 `headers.go`（2026-10-20/21 双版本真机抓包）：
-     * 国内版 **5.8.3**（endpoint www.workbuddy.cn）、国际版 **5.8.4**（www.workbuddy.ai）。
-     * 两版发版节奏不同，**必须按 realm 分开**：国际版用 CN 的版本号会与上游实际分发包对不上
-     * （旧实现共用 5.5.4，是「UA 指纹过期」的一部分）。
+     * 出站 WorkBuddy 客户端版本 —— 对齐上游 `headers.go`（2026-12-02 国际版 5.11.7 真机重采）：
+     * 国内版 **5.11.3**（endpoint www.workbuddy.cn）、国际版 **5.11.7**（www.workbuddy.ai）。
+     * 两版发版节奏不同，**必须按 realm 分开**：国际版用 CN 的版本号会与上游实际分发包对不上。
+     * 国际版旧值 5.9.4 是 2026-10-30 的分发包，已过期（UA 指纹与出站头族都会对不上）。
      */
     const val DEFAULT_CLIENT_VERSION_CN = "5.11.3"
-    const val DEFAULT_CLIENT_VERSION_GLOBAL = "5.9.4"
+    const val DEFAULT_CLIENT_VERSION_GLOBAL = "5.11.7"
     /** 官方内置 CLI 版本（两版分发包同一值）。 */
     /**
      * 官方 CLI 版本（2026-10-26 起为 2.176.0）：UA 的 `CLI/<v>` 段与登录链接的 version 同源。
@@ -75,8 +75,6 @@ object Up {
      * `?platform=CLI&version=` 打 console/auth/risk-context —— **版本串确实进风控判定**，
      * 落后两个小版本时登录页会按旧客户端渲染并埋点。上游 CLI 日更，此常量跟 dist-tag latest 走。
      */
-    const val DEFAULT_CLI_VERSION = "2.176.0"
-
     /** 按 realm 取生效的客户端版本。 */
     fun clientVersion(realm: String): String =
         if (realm == "global") DEFAULT_CLIENT_VERSION_GLOBAL else DEFAULT_CLIENT_VERSION_CN
@@ -156,25 +154,16 @@ object Up {
     const val P_CLAIM_GIFT = "/billing/meter/claim-gift"
 
     /**
-     * 桌面分发包**内置**的 CLI 版本（与 npm 上 `@tencent-ai/codebuddy-code` 的 latest 不是同一个东西）。
-     *
-     * 上游 10-30 拆包取证：5.9.3/5.9.4 桌面端 `cli/package.json` 的 `@genie/agent-cli` 是
-     * **2.165.0**，真机 chat UA 的 `CLI/<v>` 段就是它；而授权链接与 CLI 侧 UA 用的是 npm
-     * dist-tag latest（[DEFAULT_CLI_VERSION]）。两者混用会让 UA 与实际分发包对不上。
-     */
-    const val BUILTIN_CLI_VERSION = "2.165.0"
-
-    /**
      * 出站 UA 的 `CLI/<v>` 段：**随分发包走**，不是一个全局值。
      *
-     * 上游 2026-11-16 拆包取证（commit 2fa6876e）：CN 5.11.3 包内置 `@genie/agent-cli`
-     * 2.176.0；国际分发包最新仍是 5.9.4（带 2.165.0）。两者混用会让 UA 与实际包对不上，
-     * 与国际链路无关的 CN 升级也不该改国际链路的形状。
+     * 上游 2026-12-02 拆包 + 真机抓包：CN 5.11.3 与国际 5.11.7 两个分发包内置的
+     * `@genie/agent-cli` **同为 2.176.0**（国际版旧值 2.165.0 已过期）。
+     * 保留按 realm 的函数形态，是为了日后两版再次分叉时只改这里。
      */
-    fun cliVersion(realm: String): String = if (realm == "global") "2.165.0" else "2.176.0"
+    fun cliVersion(realm: String): String = "2.176.0"
 
-    /** 桌面客户端 UA（CN 5.11.3 分发包，内嵌 CLI 2.176.0）。国际版请用 [workBuddyUA]。 */
-    const val UA_DESKTOP = "WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0"
+    // 桌面端 UA 不再保留独立常量：CN 5.11.3 与国际 5.11.7 两个版本都在用，且国际版的品牌段
+    // 是 workbuddy-ai（不是 WorkBuddy）——写死一个常量必然对一侧失真，统一走 [workBuddyUA]。
     /** Web 端浏览器 UA（desktop.go:267）。 */
     const val UA_WEB = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"
     /** 小程序口径头值（tasks.go:35）。 */
@@ -414,7 +403,12 @@ enum class ErrKind {
      *  - 罚号会与「全冷却兜底」互相喂（兜底把冷却号再送上游 → 又撞 6021 → 又续订 600s），
      *    把几秒的排队放大成整段时间全量 429；
      *  - 换号也没用（排的是**渠道**队列，不是某个号），所以既不罚号也不轮转。
-     * 处置：原样 503 透传上游文案 + 短 Retry-After，让客户端几秒后重试。
+     * 处置（2026-10-29 上游 PR #108 修正，勿再按旧结论实现）：**不罚号**；
+     *  - 6020 带 `data.retry_after`（实测 40s）：不换号（队列按 client_user_type 全局共享，
+     *    换号必撞同一堵墙），按上游给的秒数回 429 + Retry-After；
+     *  - 6021（队列满、无 retry_after）：**保留轮转** —— 实测同一分钟内既有 6021 也有成功，
+     *    换号有机会碰上空窗。终态统一 429（SDK 只对 429 按 Retry-After 排队重试，
+     *    503 多被当不可重试的服务端故障）。
      */
     UPSTREAM_BUSY,
 }
@@ -519,15 +513,18 @@ class UpstreamClient(
             b.header("Referer", "$origin/")
             b.header("User-Agent", if (userAgentOverride.isNotBlank()) userAgentOverride else Up.workBuddyUA(realm))
         }
-        // 国内版 5.11.3 桌面端在**产品 endpoint** 上追加的客户端身份三头（上游 issue #257，
-        // 2026-11-18 真机抓包 130 次恒同现：5.11.3 / windows / WorkBuddy）。
-        // 国际版分发包没有这一层 —— **绝不能**跟着加，否则等于给国际链路套上它不存在的指纹。
+        // 桌面端 5.11.x 在**产品 endpoint** 上追加的客户端身份三头（上游 issue #257）。
+        //
+        // **两侧都发，只有产品段按 realm 分叉**：国际版 5.11.7 的 applicationName 是打包期
+        // 改写后的小写 slug `workbuddy-ai`（与 UA 第二段同源）。1.7.4 的「国际版不发」建立在
+        // 「国际版停在 5.9.4、没有 proxy-env2 拦截器」这个**版本前提**上；国际版升到 5.11.7
+        // 后前提消失 —— 2026-12-02 真机 339 条首方 flow 里 280 条恒为 5.11.7 / windows /
+        // workbuddy-ai。继续不发，国际链路就是「缺了三头的残缺客户端」，反而更可疑。
+        //
         // 小程序口径的请求必须撤掉这三个头；本项目 growth 的 mp 路径尚未接入，故此处无需排除。
-        if (realm == "cn") {
-            b.header("X-Client-Version", Up.clientVersion(realm))
-            b.header("X-Client-Platform", "windows")
-            b.header("X-Client-Product", "WorkBuddy")
-        }
+        b.header("X-Client-Version", Up.clientVersion(realm))
+        b.header("X-Client-Platform", "windows")
+        b.header("X-Client-Product", if (realm == "global") "workbuddy-ai" else "WorkBuddy")
         if (auth != null) {
             if (auth.access_token.isNotBlank()) b.header("Authorization", "Bearer ${auth.access_token}")
             if (auth.uid.isNotBlank()) {
@@ -1272,6 +1269,14 @@ class UpstreamClient(
         bodyText: String,
         clientIp: String?,
         conv: ConvIds = ConvIds(),
+        /**
+         * 单次调用的**总超时**（毫秒，0 = 用客户端默认）。
+         *
+         * 目前只有「模型检测」用它：OkHttp 的 `Call.timeout()` 覆盖整个调用（含读 body），
+         * 是唯一能中断「上游迟迟不吐首 token」的手段 —— 共享的 chat 客户端是
+         * `callTimeout(0)` + `readTimeout(600s)`，不设它就要挂满 10 分钟。
+         */
+        timeoutMs: Long = 0,
     ): Response = withContext(Dispatchers.IO) {
         val realm = auth.realm
         var last: Response? = null
@@ -1291,8 +1296,10 @@ class UpstreamClient(
                     // 关掉「低延迟模式」即恢复默认（OkHttp 自动 gzip + 透明解压）。
                     if (lowLatency) header("Accept-Encoding", "identity")
                 }.build()
+            val call = chatHttp.newCall(req)
+            if (timeoutMs > 0) call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
             val resp = try {
-                chatHttp.newCall(req).execute()
+                call.execute()
             } catch (e: Throwable) {
                 // **只对「建连阶段」失败换下一个 base**：请求根本没送达上游，换域重发安全。
                 // 读超时 / 连接中途重置时 POST 已经发出、上游可能已在生成并计费，换 base 重发
@@ -1826,9 +1833,9 @@ class UpstreamClient(
             put("userNickname", JsonPrimitive(auth.nickname)); put("product", JsonPrimitive("SaaS"))
             put("releaseDate", JsonPrimitive(1789036585355L))
             put("commit", JsonPrimitive("5f9692923c93033111c51ad7b003eb80204a9b75"))
-            put("ideName", JsonPrimitive("WorkBuddy")); put("ideType", JsonPrimitive("WorkBuddy")); put("ideVersion", JsonPrimitive("5.5.6"))
+            put("ideName", JsonPrimitive("WorkBuddy")); put("ideType", JsonPrimitive("WorkBuddy")); put("ideVersion", JsonPrimitive(Up.clientVersion(auth.realm)))
             put("machineId", JsonPrimitive(Up.stableId(auth.uid, "machine"))); put("sessionId", JsonPrimitive(Up.stableId(auth.uid, "session")))
-            put("extName", JsonPrimitive("workbuddy-desktop")); put("extVersion", JsonPrimitive("5.5.6"))
+            put("extName", JsonPrimitive("workbuddy-desktop")); put("extVersion", JsonPrimitive(Up.clientVersion(auth.realm)))
             put("os", JsonPrimitive("win32")); put("arch", JsonPrimitive("x64")); put("osVersion", JsonPrimitive("10.0.26220"))
             put("cpuCores", JsonPrimitive(20)); put("memorySize", JsonPrimitive(24))
             put("timestamp", JsonPrimitive(now)); put("presentAt", JsonPrimitive(now))
@@ -1847,7 +1854,7 @@ class UpstreamClient(
         val r = execRaw("POST", base + Up.P_REPORT, "application/json;charset=UTF-8", body) { b ->
             b.header("Authorization", "Bearer ${auth.access_token}")
             b.header("Accept", "application/json, text/plain, */*")
-            b.header("User-Agent", Up.UA_DESKTOP)
+            b.header("User-Agent", Up.workBuddyUA(auth.realm))
             b.header("X-Domain", base)
             b.header("X-Product", "SaaS")
             b.header("X-Request-ID", Up.stableId(auth.uid, "req") + (System.nanoTime() % 1_000_000L))
@@ -1921,7 +1928,7 @@ class UpstreamClient(
         val r = execRaw("POST", Up.base(auth.realm) + Up.P_APPEARANCE_SET, "application/json;charset=UTF-8", body) { b ->
             b.header("Authorization", "Bearer ${auth.access_token}")
             b.header("Accept", "application/json, text/plain, */*")
-            b.header("User-Agent", Up.UA_DESKTOP); b.header("X-Product", "SaaS")
+            b.header("User-Agent", Up.workBuddyUA(auth.realm)); b.header("X-Product", "SaaS")
             if (auth.uid.isNotBlank()) b.header("X-User-Id", auth.uid)
         }
         logCall("POST", r)
@@ -2203,6 +2210,10 @@ private val JsonPrimitive.strOrNull: String?
  * 顺序自「严」到「宽」，每层先后都有语义依据（Go 注释原文摘要）：
  *  0. 11102/14401「该模型 id 不存在」与 11158「账号类型无权限」最具体，最先判
  *     （只认 400/404；429+11102 属限流走第 4 层）；前者请求级不轮转，后者换号；
+ *  0.5 渠道校验（11-128/11128 且 msg 属渠道文案）→ 软冷却不 Disable：必须排在账号
+ *     故障之前，否则 "request illegal" 会被兜底吞成 ACCOUNT_FAULT → 误禁用整池；
+ *  0.55 6020/6021 渠道级排队 → 容量信号，先于模型繁忙与 429 兜底；
+ *  0.6 14003 模型繁忙 → 模型级短冷却，必须先于 429 兜底（否则被当账号级 600s 罚）；
  *  1. 402 真正的计费余额耗尽，最严、最不可自愈；
  *  2. session 终态（12153 等）需人工重登，精确 marker 优先于宽泛的限流层；
  *  3. 账号级授权/配额故障（11140 request illegal / 14017 trial not activated）——

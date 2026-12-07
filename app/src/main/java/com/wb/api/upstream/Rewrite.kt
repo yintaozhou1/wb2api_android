@@ -360,6 +360,16 @@ object Rewrite {
      * 不含 `\u` 时原样返回（正常 pattern 零额外开销）；译后仍编不过返回 null，由调用方
      * **丢掉这个 pattern**：丢它只是放宽一条本地正则，留着等于让整包 tools 被上游否掉（11129）。
      */
+    /**
+     * pattern 里对 NUL 码位的引用（RE2 的 `\x{0}` / `\x00`、JS 的 `\u0000` / `\u{0}`）。
+     *
+     * 上游 issue #333：这类 pattern 会被上游整包 11133 拒收（删掉 pattern 即 200）。
+     * 丢掉一条本地入参正则只是放宽校验，留着则可能让整包 tools 作废 —— 与上面 `\u` 同口径。
+     */
+    private val nulRef = Regex("""\\x\{0+\}|\\x00|\\u0{4}|\\u\{0+\}""")
+
+    private fun hasNulRef(p: String): Boolean = p.indexOf('\u0000') >= 0 || nulRef.containsMatchIn(p)
+
     private fun re2Pattern(p: String): String? {
         if (!p.contains("\\u")) return p
         val q = reUEscape.replace(p) { m ->
@@ -377,7 +387,9 @@ object Rewrite {
                 val p = m["pattern"]
                 if (p is String) {
                     val fixed = re2Pattern(if (p.contains("\\_")) p.replace("\\_", "_") else p)
-                    if (fixed == null) m.remove("pattern") else if (fixed != p) m["pattern"] = fixed
+                    // 译后仍含 NUL 引用（含译出来的 `\x{0}`）→ 与「编不过」同待遇：丢掉 pattern。
+                    if (fixed == null || hasNulRef(fixed)) m.remove("pattern")
+                    else if (fixed != p) m["pattern"] = fixed
                 }
                 val props = m["patternProperties"]
                 if (props is MutableMap<*, *>) {
