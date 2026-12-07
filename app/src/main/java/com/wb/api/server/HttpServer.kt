@@ -602,6 +602,8 @@ class Router {
             put("disabled", JsonPrimitive(counts.disabled))
             // paused 是 disabled 的细分（已计入 disabled），单独透出让面板能区分「停用原因」。
             put("paused", JsonPrimitive(counts.paused))
+            // 凭证死（必须重新登录才能恢复）单独一档：与 disabled 的处置完全不同。
+            put("credential_dead", JsonPrimitive(counts.dead))
             put("in_flight_full", JsonPrimitive(counts.inFlightFull))
             put("sticky_sessions", JsonPrimitive(Gateway.pool.stickyCount()))
             put("redis_mode", JsonPrimitive("noop"))

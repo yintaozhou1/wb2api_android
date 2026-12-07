@@ -240,7 +240,8 @@ object Scheduler {
             when (r.state) {
                 "renewed" -> {
                     r.renewed?.let { Gateway.store.saveAuth(it) }
-                    Gateway.pool.reload()
+                    // reload 放到循环外：它要读磁盘 + 重建状态缓存，逐号调用在 8 号池上是
+                    // 8 次全量重载，还会用磁盘旧快照覆盖刚写入的冷却/粘性。
                     ok++
                 }
                 "dead" -> Gateway.pool.markSessionDead(a.uid)
@@ -249,6 +250,7 @@ object Scheduler {
             }
             LogBus.log("[token] uid=${a.uid.take(8)} ${r.state}：${r.message}")
         }
+        if (ok > 0) Gateway.pool.reload()
         LogBus.log("[token] 保活完成 $ok/${targets.size}")
     }
 
@@ -308,11 +310,23 @@ object Scheduler {
         val accounts = Gateway.store.auths()
         if (accounts.isEmpty()) return
         var ok = 0
+        var pending = 0
         accounts.forEach { a ->
             runCatching { runBlocking { op(a) } }
-                .onSuccess { ok++ }
+                .onSuccess { r ->
+                    // 返回值必须区分「真成功 / 上游处理中 / 失败」：签到类的回执有
+                    // ok / 已签到 / 请求处理中 / 签到失败 四种非异常形态，只要没抛异常就记
+                    // 成功会让日志与面板显示「完成 12/12」而实际一个积分都没到账。
+                    val text = (r as? String)?.trim().orEmpty()
+                    when {
+                        text.isEmpty() || text == "ok" || text == "success" || text == "已签到" -> ok++
+                        text.contains("处理中") -> pending++
+                        else -> LogBus.log("$label ${a.nickname.take(6)}: $text")
+                    }
+                }
                 .onFailure { LogBus.log("$label ${a.nickname.take(6)}: ${it.message}") }
         }
-        LogBus.log("panel: $label 完成 $ok/${accounts.size} 个账号")
+        val extra = if (pending > 0) "（另有 $pending 个上游处理中，稍后自动重试）" else ""
+        LogBus.log("panel: $label 完成 $ok/${accounts.size} 个账号$extra")
     }
 }

@@ -82,6 +82,10 @@ object ChatHandler {
      * @param errKind / errStatus / errBody 首帧前失败时的**真实原因**。没有它们时，轮转耗尽后
      *   `runPipeline` 只能拿 lastKind=NONE 去 mapError，最终报「号都挂了」（no_healthy_account），
      *   而实际可能是渠道校验 / 模型配额 / 内容拦截 —— 错误文案指向错误的方向，用户无从判断。
+     * @param answered 本次失败**已经把错误响应写完给客户端**（responder 内部调过 mapError）。
+     *   语义与 [sent] 不同：`sent` 是「有字节出去了，不能再改状态码」，而 `answered` 是
+     *   「这一跳是我们自己回的错误（4xx），不是一次 2xx 成功」——`/status` 的 http_success
+     *   必须按它排除，否则「上游 11102 模型不存在」也会被记成 HTTP 成功（指标失真）。
      */
     internal data class Hop(
         val ok: Boolean,
@@ -92,6 +96,7 @@ object ChatHandler {
         val errKind: ErrKind = ErrKind.NONE,
         val errStatus: Int = 0,
         val errBody: String = "",
+        val answered: Boolean = false,
     )
 
     /**
@@ -179,7 +184,13 @@ object ChatHandler {
         stream: Boolean,
         responder: (Res, okhttp3.Response, AuthEntry, String, String, Req, String, Long) -> Hop,
     ) {
-        val modelRaw = chatBody["model"]?.primText() ?: ""
+        // 客户端省略 model（只配置了一个模型时很常见）：上游有 "auto" 路由器，直接发空 id
+        // 会拿到 11102（1.7.5 起是请求级 400）—— 把一个无害的省略变成硬错误。
+        // 域按「第一个可用账号」的 realm 选，避免只有 global 账号时落到 cn 域白失败。
+        val modelRaw = chatBody["model"]?.primText()?.takeIf { it.isNotBlank() } ?: run {
+            val realm = Gateway.store.auths().firstOrNull { !Gateway.store.stateOf(it.uid).disabled }?.realm ?: "cn"
+            "$realm:auto"
+        }
         val (realm, model) = resolveModel(modelRaw)
         val cfg = Gateway.store.config
 
@@ -224,8 +235,8 @@ object ChatHandler {
         var selectionFailed = false
         // 选号失败的成因拆解（对齐上游 pool/nopick.go，issue #276）：no_healthy_account
         // 太笼统 —— 池里 15 个有余额的号时，真实原因可能是禁用/暂停/死号/冷却/在途占满/
-        // 模型冷却/本轮已试过，处置完全不同。失败时填，随 503 的 hint 与日志一起给出。
-        var noPick = ""
+        // 模型冷却/本轮已试过，处置完全不同。失败时填，随 503/429 的 hint 与日志一起给出。
+        var noPick: com.wb.api.pool.AccountPool.PickBreakdown? = null
         // 「模型繁忙」只等一次的额度（上游 issue #46）：不占换号次数、等待期间不占在途名额。
         var busyWaited = false
         // 「号都在途占满」只等一次的额度（上游 issue #117）：与上面同一套「不占换号次数」的语义。
@@ -240,7 +251,10 @@ object ChatHandler {
                     // 上游繁忙是间歇的，等几秒大概率就好；直接回 503 会让客户端几秒内
                     // 连撞几次后熔断，用户体验就是「经常断」（上游 issue #46）。
                     if (!busyWaited) {
-                        val waitMs = Gateway.pool.modelBusyWaitMs(model, 10_000, realm)
+                        // 上限 5s（原 10s）：14003 的冷却基数就是 10s，剩余超 5s 时不值得
+                        // 占着一个工作线程干等 —— 那时 mapError 会带 Retry-After 告诉客户端
+                        // 「几秒后再来」，让客户端侧退避比在这里阻塞更省资源。
+                        val waitMs = Gateway.pool.modelBusyWaitMs(model, 5_000, realm)
                         if (waitMs > 0) {
                             busyWaited = true
                             LogBus.log("$realm|$model 全池模型繁忙 → 等 ${waitMs}ms 后重试一次")
@@ -252,8 +266,10 @@ object ChatHandler {
                     // 直接 503 会让「只差一个并发槽」的请求失败（issue #117）。
                     if (!slotWaited && Gateway.pool.slotWaitForModel(model, realm)) {
                         slotWaited = true
-                        val deadline = System.currentTimeMillis() + 10_000
-                        LogBus.log("$realm|$model 全池在途占满 → 等一个名额（最多 10s）后重试一次")
+                        // 名额随请求收尾释放，正常只要几十毫秒；5s 已是极宽的上界，
+                        // 再长只是把工作线程睡住（HTTP 池只有 32 个工作线程）。
+                        val deadline = System.currentTimeMillis() + 5_000
+                        LogBus.log("$realm|$model 全池在途占满 → 等一个名额（最多 5s）后重试一次")
                         while (System.currentTimeMillis() < deadline &&
                             Gateway.pool.slotWaitForModel(model, realm)
                         ) {
@@ -262,7 +278,7 @@ object ChatHandler {
                         if (!Gateway.pool.slotWaitForModel(model, realm)) continue
                     }
                     noPick = Gateway.pool.pickBreakdown(realm, model, tried)
-                    LogBus.log("$realm|$model 无可用账号：$noPick")
+                    LogBus.log("$realm|$model 无可用账号：${noPick.compact}")
                     selectionFailed = true
                     break
                 }
@@ -344,7 +360,9 @@ object ChatHandler {
                             // keep-alive 连接上，下一条响应会被客户端当成上一条流的延续
                             // （表现为「响应解析失败 / 串包」，且该连接必然被复用）。
                             runCatching { res.endStream() }
-                            httpOk = true
+                            // 只有「真的 2xx」才算 HTTP 成功：responder 自己回的错误
+                            // （answered=true，如 400 模型不存在 / 内容拦截）不能记成成功。
+                            if (!hop.answered) httpOk = true
                             Gateway.pool.stickyUnbind(sessionKey ?: reqId)
                             return
                         }
@@ -462,7 +480,10 @@ object ChatHandler {
      * 粘性号在当前模型被限流/账号冷却/在途占满时，必须解绑并回落普通轮换。
      */
     private fun pickAccount(realm: String, model: String, sessionKey: String?, tried: Set<String>): AuthEntry? {
-        if (sessionKey != null) {
+        // WAF IP 级封锁期内粘性号同样不能用：pick() 会因 wafActive 直接返回 null，但粘性分支
+        // 绕过了 pick —— 于是「封锁期」只对没绑会话的请求生效，绑过的请求照旧出站被拦
+        // （多打一轮、多记一次失败）。锁定期内**不解绑**：解除后这条会话仍应回到同一个号。
+        if (sessionKey != null && !Gateway.pool.wafActive(realm)) {
             val uid = Gateway.pool.stickyGet(sessionKey)
             if (uid != null && uid !in tried) {
                 val a = Gateway.store.getAuth(uid)
@@ -910,12 +931,16 @@ object ChatHandler {
             if (!sawDone) {
                 LogBus.log("| # $realm/$model uid=${auth.uid.take(8)} 上游未发 [DONE]（EOF 收尾）→ 网关兜底补发")
             }
-            // ★ 关键修复：无论上游是否显式发过 [DONE]，都**恰好**向客户端补一个 [DONE]。
-            //   权威依据：Go 参考实现 internal/upstream/sse.go 的 StreamHint ——
-            //   「保证恰好写一个 [DONE]（上游漏发时兜底补上）」。上游经常在 EOF 处直接收尾
-            //   而不发 [DONE]，此时 Agent 类客户端会认为流未正常结束，于是**不再发起下一轮**
-            //   （表现为「模型回复完就不续传，要手动说"继续"」）。
-            res.chunk("data: [DONE]\n\n")
+            // ★ 关键修复：上游**正常收尾**（没发 error 帧）时，无论它是否显式发过 [DONE]，
+            //   都**恰好**向客户端补一个 [DONE]。权威依据：Go 参考实现 internal/upstream/sse.go
+            //   的 StreamHint ——「保证恰好写一个 [DONE]（上游漏发时兜底补上）」。上游经常在 EOF
+            //   处直接收尾而不发 [DONE]，此时 Agent 类客户端会认为流未正常结束，于是**不再发起
+            //   下一轮**（表现为「模型回复完就不续传，要手动说"继续"」）。
+            //
+            //   但**已转发 error 帧**时绝不能补：上面已经把 `data: {\"error\":...}` 写给了客户端，
+            //   再补一个 [DONE] 等于告诉客户端「这轮正常结束」——按 [DONE] 判成功的适配器会把
+            //   一次失败记成一次成功的空回复（工具调用被吞、账号不被处置）。
+            if (errFrame == null) res.chunk("data: [DONE]\n\n")
         } finally {
             runCatching { reader.close() }
         }
@@ -926,7 +951,7 @@ object ChatHandler {
             val kind = Classify.frame(ef)
             noteError(auth, kind, 200, model, ef)
             LogBus.log("| # $realm/$model uid=${auth.uid.take(8)} 上游 error 帧 kind=$kind payload=${ef.safeTake(200).replace('\n', ' ')}")
-            return Hop(ok = false, sent = true, errKind = kind, errBody = ef)
+            return Hop(ok = false, sent = true, errKind = kind, errBody = ef, answered = true)
         }
         Gateway.pool.onSuccess(auth.uid, usage.completion, dur, 0.0, model, usage.prompt, usage.cached, ttfbMs)
         // 原来这条日志把**端到端耗时**写成 `ttfb=`（名不符实），一并修正：两者都打出来。
@@ -1028,7 +1053,7 @@ object ChatHandler {
             // 当成「首帧前失败」而换号重发，但 Res 已发出字节（sendBytes 里 `if (sent) return`），
             // 后续写入成为 no-op —— 最终「客户端拿到错误、网关却记为成功」并白白多打一次上游。
             mapError(res, kind, ef, model, false, realm)
-            return Hop(ok = false, sent = true, errKind = kind, errBody = ef)
+            return Hop(ok = false, sent = true, errKind = kind, errBody = ef, answered = true)
         }
 
         // 正文里的 <think:SUF> 拆回 thinking（issue #194）：这类标签是上游把思考串漏进
@@ -1217,8 +1242,9 @@ object ChatHandler {
             SessionVerdict.ALIVE -> {
                 // 必须落盘：只改内存的话，重启会拿旧 RT 去刷新，反而变成真死。
                 proof.renewed?.let { Gateway.store.saveAuth(it) }
-                // 只停 30s（不是 soft_rate 的 600s 起）：access token 在本端是 1h 固定到期、
-                // 且没有其它主动续期点，按 600s 罚会让每个号每小时白停 10 分钟。30s 足够
+                // 只停 30s（不是 soft_rate 的 600s 起）：access token 在本端是 1h 固定到期，
+                // 而续期点有两个（请求前 ensureFreshToken + 保活巡检），自然过期只会偶发一次；
+                // 按 600s 罚会让每个号每次过期白停 10 分钟。30s 足够
                 // 压住「同一时刻多个并发请求都带旧 token」的抖动，又几乎不损容量。
                 Gateway.pool.softCooldownForSession(auth.uid, "网关 401 但 refresh 成功（瞬时拦截）", baseSec = 30)
                 LogBus.log("| 401 求证：refresh 成功 → 瞬时拦截，不计 session dead（uid=${auth.uid.take(8)}）")
@@ -1298,7 +1324,7 @@ object ChatHandler {
         model: String,
         selectionFailed: Boolean,
         realm: String = "",
-        noPick: String = "",
+        noPick: com.wb.api.pool.AccountPool.PickBreakdown? = null,
     ) {
         var msg = body.ifBlank {
             when (kind) {
@@ -1343,11 +1369,24 @@ object ChatHandler {
         // 配额语义专用：`error.type = insufficient_quota` + `error.code = <上游业务码，数字>`。
         var finalErrType = "api_error"
         var finalNumCode: Int? = null
+        // 全池在途占满（上游 issue #316）：号是好的，只是每个号都跑满 max_in_flight。
+        // 回 503 等于说「服务挂了」，下游按服务不可用盲目重试反而把槽位压得更满；
+        // 429 + Retry-After 是标准「过载，稍后重试」语义，客户端会照着头退避。
+        if (selectionFailed && errCode == "no_healthy_account" && noPick?.onlyInFlightFull == true) {
+            finalCode = 429
+            finalErrCode = "pool_busy"
+            msg = "all accounts are busy with in-flight requests; retry after a short wait"
+        }
+        // hint 必须按**覆盖后**的 finalErrCode 分支：pool_busy 是上面才由 no_healthy_account
+        // 改写出来的，用未覆盖的 errCode 判会让 pool_busy 分支恒不可达、客户端拿到的是
+        // 「check /status」这种指向错误方向的提示。
         var hint = when {
-            errCode == "no_healthy_account" ->
+            finalErrCode == "pool_busy" ->
+                "pool_busy: ${noPick?.inFlightFull ?: 0} account(s) at max in-flight; the accounts themselves are fine"
+            finalErrCode == "no_healthy_account" ->
                 "no healthy account available in pool; check /status or retry later" +
-                    (if (noPick.isNotBlank()) " · pick{$noPick}" else "")
-            errCode == "channel_verification_failed" ->
+                    (noPick?.let { " · pick{${it.compact}}" } ?: "")
+            finalErrCode == "channel_verification_failed" ->
                 "upstream channel check rejected this request shape (HTTP 400 code=11-128/11128 " +
                     "\"request illegal\", displayTips: 这次调用没通过渠道校验). The account was " +
                     "soft-cooled, not disabled; the same body is retried on other accounts. " +
@@ -1363,7 +1402,7 @@ object ChatHandler {
         //   「有几个号被挡」和「最早什么时候解封」。
         // 只在「非 WAF 型失败」时判定模型级阻塞：WAF 封锁期内 pick 也会返回 null，
         // 那种情况必须保持 waf_ip_blocked 的语义，不能改写成 model_unavailable。
-        if (selectionFailed && kind != ErrKind.WAF_BLOCK) {
+        if (selectionFailed && kind != ErrKind.WAF_BLOCK && finalErrCode != "pool_busy") {
             val block = Gateway.pool.modelBlocked(model, realm)
             if (block.blocked && modelBlockAllQuota(block)) {
                 // ★ 全池该模型的锁**清一色是「用量配额」**（6004/6000：上游明说用量已超出
@@ -1409,11 +1448,16 @@ object ChatHandler {
         val retryAfter = when (finalErrCode) {
             "model_busy", "rate_limit_exceeded" -> {
                 val block = Gateway.pool.modelBlocked(model, realm)
-                // 只到「解封时刻还没到」才发：已过期（until <= now）说明台账陈旧，硬给
-                // 1 秒会让客户端立刻重撞一次，正是上面注释要避免的那颗「1 秒」。
+                // 只到「解封时刻还没到」才发具体秒数：已过期（until <= now）说明台账陈旧。
                 val nowSec = System.currentTimeMillis() / 1000
-                if (block.until > nowSec) (block.until - nowSec).coerceIn(1, 60) else 0L
+                if (block.until > nowSec) (block.until - nowSec).coerceIn(1, 60)
+                // 模型忙但台账没给时刻：回 5s 兜底。不发头等于「立刻重试」，客户端会连着
+                // 撞同一个忙模型；5s 与 pool_busy / upstream_busy 的缺省同档，不会长到挂起。
+                // 账号级限流（rate_limit_exceeded）仍不发 —— 客户端有自己的退避策略。
+                else if (finalErrCode == "model_busy") 5L else 0L
             }
+            // 全池在途占满：名额随请求收尾释放，无法预估，固定 5s（与 upstream_busy 缺省同档）。
+            "pool_busy" -> 5L
             // 6020/6021 排队：优先用上游给的口径（body 的 data.retry_after，6020 实测 40s），
             // 拿不到按 5s 兜底；封顶 600s —— 客户端把这个头当「睡多久」的指令且不设上限，
             // 报几十分钟出去就是静默挂起（比报错更难排查）。
@@ -1971,7 +2015,7 @@ object ChatHandler {
                 // 两种语义，客户端据此做的重试决策就会错一半。
                 // 错误体已回写 → sent=true，避免被 runPipeline 当成「未发数据」而重试。
                 mapError(res, kind, ef, model, false, realm)
-                return Hop(ok = false, sent = true, errKind = kind, errBody = ef)
+                return Hop(ok = false, sent = true, errKind = kind, errBody = ef, answered = true)
             }
 
             val pt = if (usage.prompt > 0) usage.prompt else (String(req.body).length / 4).toLong()
@@ -2245,7 +2289,7 @@ object ChatHandler {
                 // 与 endStream），必须标 sent=true。否则 runPipeline 判成「首帧前失败」
                 // 而换号重试 —— 但 Res.sent 已为 true，重试的 chunk 全被丢弃，客户端
                 // 只看到一个 failed，网关却白打 2 次上游（真实计费）并记 3 次错误。
-                return Hop(ok = false, sent = true, errKind = kind, errBody = ef)
+                return Hop(ok = false, sent = true, errKind = kind, errBody = ef, answered = true)
             }
 
             // DSML：吐出暂扣的尾部正文，并把还原出的调用并入 toolCalls，让它们与结构化
