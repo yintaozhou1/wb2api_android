@@ -204,7 +204,7 @@ class Store(private val context: Context) {
     }
 
     fun stateOf(uid: String): AccountState =
-        stateCache.getOrPut(uid) { state.accounts[uid] ?: AccountState(uid = uid) }
+        stateCache[uid] ?: (state.accounts[uid] ?: AccountState(uid = uid)).also { stateCache.putIfAbsent(uid, it) }
 
     fun putState(s: AccountState) { stateCache[s.uid] = s }
 

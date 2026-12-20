@@ -344,7 +344,9 @@ class AccountPool(
          */
         val onlyInFlightFull: Boolean
             get() = inFlightFull > 0 && healthy == 0 && cooling == 0 && paused == 0 &&
-                disabled == 0 && dead == 0 && modelBlocked == 0
+                disabled == 0 && modelBlocked == 0 && !waf
+        // 注：`dead`（凭证失效号）不参与判定 —— 与上游 NoPick 的桶口径一致（上游没有这个桶），
+        // 且死号不是「拦路成因」（它永远不会被选中，不改变「其余号都在途占满」的结论）。
     }
 
     fun pickBreakdown(realm: String, model: String, tried: Set<String>): PickBreakdown {
@@ -605,11 +607,17 @@ class AccountPool(
                 // 是**请求级可重试信号**，不是账号被封。处置对齐新上游 17b5204：
                 // 软冷却（soft_rate 基数 + soft_streak 指数、封顶 soft_rate_max），
                 // **不 Disable、不喂熔断** —— 上游解除标记 / 本端补齐指纹后自愈。
-                val base = Durations.parse(p.cooldown.soft_rate, 600)
-                val streak = s.soft_streak + 1
-                val cool = (base * (1L shl (streak - 1).coerceIn(0, 8))).coerceAtMost(cap)
-                ns = ns.copy(cool_until = t + cool, cool_kind = "channel_block", soft_streak = streak)
-                log("channel_block(keep account)", uid, model, cool)
+                // **已在 channel_block 冷却中不再推进**（与 soft_rate 的 held 同口径）：
+                // 否则全冷却兜底会反复把同一个号送回上游、每次把冷却翻倍堆到 soft_rate_max。
+                if (s.cool_kind == "channel_block" && s.cool_until > t) {
+                    log("channel_block(held)", uid, model, s.cool_until - t)
+                } else {
+                    val base = Durations.parse(p.cooldown.soft_rate, 600)
+                    val streak = s.soft_streak + 1
+                    val cool = (base * (1L shl (streak - 1).coerceIn(0, 8))).coerceAtMost(cap)
+                    ns = ns.copy(cool_until = t + cool, cool_kind = "channel_block", soft_streak = streak)
+                    log("channel_block(keep account)", uid, model, cool)
+                }
             }
             ErrKind.UPSTREAM_BUSY -> {
                 // 6020/6021 渠道级排队（上游 client.go）：**不罚号、不改任何冷却台账**。
@@ -664,7 +672,11 @@ class AccountPool(
                 noteWaf(uid)
                 // 对齐 Go：WAF 403 若带 Retry-After 头则**冷却到该时刻**（不做指数堆加）；
                 // 否则 60s 基数 + soft_streak 指数、封顶 soft_rate_max。
-                if (retryAfterSec > 0) {
+                // **已在 waf 冷却中不再推进**（held）：全冷却兜底会反复命中同一号，
+                // 不设防会把 60s 一路叠到 soft_rate_max。
+                if (s.cool_kind == "waf" && s.cool_until > t) {
+                    log("waf(held)", uid, model, s.cool_until - t)
+                } else if (retryAfterSec > 0) {
                     val cool = minOf(retryAfterSec, cap)
                     ns = ns.copy(cool_until = t + cool, cool_kind = "waf", soft_streak = ns.soft_streak + 1)
                     log("waf(retry-after)", uid, model, cool)
@@ -686,14 +698,21 @@ class AccountPool(
                 // （对齐 Go recordBreakerFailureLocked：d = breakerCooldown << retryCount，
                 //  触发即 fails=0、retryCount++）。用连续失败数当指数会让同一个坏号每次再
                 // 失败都线性放大，且触发后不归零 → 退避无界膨胀。
-                val streak = ns.breaker_fail_streak + 1
-                if (streak >= p.pool.breaker_threshold) {
-                    val base = Durations.parse(p.pool.breaker_cooldown, 1800)
-                    val cap2 = Durations.parse(p.pool.breaker_cooldown_max, 21600)
-                    val cool = (base * (1L shl ns.breaker_retry.coerceIn(0, 6))).coerceAtMost(cap2)
-                    ns = ns.copy(breaker_until = t + cool, breaker_fail_streak = 0, breaker_retry = ns.breaker_retry + 1)
-                    log("breaker", uid, model, cool)
-                } else ns = ns.copy(breaker_fail_streak = streak)
+                // 裸 500（无业务码的信封）：网关/会话侧瞬时不可用，不是账号的错 —— 只换号、
+                // 不喂熔断（对齐上游 Error.Bare500 / hub 5c004c91d）。否则一次网关抖动会把
+                // 整片健康号依次打进 30 分钟熔断。
+                if (com.wb.api.upstream.Classify.isBare500(status, body)) {
+                    log("bare_500(no penalty)", uid, model, 0)
+                } else {
+                    val streak = ns.breaker_fail_streak + 1
+                    if (streak >= p.pool.breaker_threshold) {
+                        val base = Durations.parse(p.pool.breaker_cooldown, 1800)
+                        val cap2 = Durations.parse(p.pool.breaker_cooldown_max, 21600)
+                        val cool = (base * (1L shl ns.breaker_retry.coerceIn(0, 6))).coerceAtMost(cap2)
+                        ns = ns.copy(breaker_until = t + cool, breaker_fail_streak = 0, breaker_retry = ns.breaker_retry + 1)
+                        log("breaker", uid, model, cool)
+                    } else ns = ns.copy(breaker_fail_streak = streak)
+                }
             }
             ErrKind.CLIENT -> {
                 // 上游 applyErrorPolicy 的 default 分支：**未知 4xx（ErrClient）喂连败计数**
@@ -740,7 +759,13 @@ class AccountPool(
         if (cool > 0) log("degrade/transport", uid, model, cool)
     }.also { persistThrottled() }
 
-    /** WAF 触发记录（按 realm 分桶，60s 窗口内出现 ≥2 个不同账号即判定该 realm 被 WAF）。 */
+    /**
+     * WAF 触发记录（按 realm 分桶）：60s 窗口内出现的**不同**被 WAF 账号数达到阈值才封锁该 realm。
+     *
+     * 阈值随可用账号数自适应（max(2, ceil(可用/2))）：两号池沿用 2；大池必须过半才认为
+     * 「出口 IP 被 WAF」，避免个别账号的偶发 403 把整域闸门停 60 秒（上游无这一层闸门，
+     * 它是本端额外保护，过松就会变成「概率性全员不可用」）。
+     */
     fun noteWaf(uid: String) {
         val realm = store.getAuth(uid)?.realm ?: "cn"
         val t = now()
@@ -748,7 +773,14 @@ class AccountPool(
         synchronized(dq) {
             dq.addLast(t to uid)
             while (dq.isNotEmpty() && dq.first().first < t - 60) dq.removeFirst()
-            if (dq.mapTo(HashSet()) { it.second }.size >= 2) wafActiveUntil[realm] = t + 60
+            val eligible = store.auths().count { a ->
+                a.realm == realm && run {
+                    val s = store.stateOf(a.uid)
+                    !s.disabled && !s.paused
+                }
+            }
+            val need = maxOf(2, (eligible + 1) / 2)
+            if (dq.mapTo(HashSet()) { it.second }.size >= need) wafActiveUntil[realm] = t + 60
         }
     }
 
@@ -797,28 +829,34 @@ class AccountPool(
     }
 
     fun revive(uid: String) {
-        val s = store.stateOf(uid)
-        // 「解冻」是全清：暂停选号一并解除（对齐上游 state.go 的 Revive）。
-        // 解冻是**全清**：含 breaker_retry（熔断退避的指数），否则解冻后第一次熔断仍按
-        // 历史触发次数退避（最长 6 小时），与「解冻 = 从头开始」的语义相反。
-        store.putState(s.copy(disabled = false, paused = false, breaker_until = 0, breaker_fail_streak = 0,
-            breaker_retry = 0, degrade_until = 0, degrade_fail_streak = 0, cool_until = 0, cool_kind = "",
-            soft_streak = 0, rate_limited_models = emptyList()))
+        // 读-改-写必须进 Store 临界区：与并发 onError/onSuccess 交错时，裸读回写会用旧快照
+        // 覆盖请求线程刚写入的冷却/熔断/成功计数（同 setCredits 的契约）。
+        store.withStateLock {
+            val s = store.stateOf(uid)
+            // 「解冻」是全清：暂停选号一并解除（对齐上游 state.go 的 Revive）。
+            // 含 breaker_retry（熔断退避的指数），否则解冻后第一次熔断仍按历史触发次数退避
+            // （最长 6 小时），与「解冻 = 从头开始」的语义相反。
+            store.putState(s.copy(disabled = false, paused = false, breaker_until = 0, breaker_fail_streak = 0,
+                breaker_retry = 0, degrade_until = 0, degrade_fail_streak = 0, cool_until = 0, cool_kind = "",
+                soft_streak = 0, rate_limited_models = emptyList()))
+        }
         store.saveState(sticky)
     }
 
     fun setDisabled(uid: String, disabled: Boolean) {
-        val s = store.stateOf(uid)
-        // 禁用是比「暂停选号」更强的终态：置禁用时顺手清掉暂停（对齐上游 disableLocked），
-        // 否则解禁后会残留一个「已暂停」，与用户看到的状态不符。
-        // 解禁时把冷却**类型**一起清掉：cool_until 早已过期但 cool_kind 残留
-        // （session_dead / account_banned）会让后续「只延长不缩短」的判定与
-        // `channel_block` 自愈逻辑按错误的种类走。禁用时不写 cool_kind，故只清不设。
-        store.putState(s.copy(
-            disabled = disabled,
-            paused = if (disabled) false else s.paused,
-            cool_kind = if (!disabled && s.cool_until <= now()) "" else s.cool_kind,
-        ))
+        store.withStateLock {
+            val s = store.stateOf(uid)
+            // 禁用是比「暂停选号」更强的终态：置禁用时顺手清掉暂停（对齐上游 disableLocked），
+            // 否则解禁后会残留一个「已暂停」，与用户看到的状态不符。
+            // 解禁时把冷却**类型**一起清掉：cool_until 早已过期但 cool_kind 残留
+            // （session_dead / account_banned）会让后续「只延长不缩短」的判定与
+            // `channel_block` 自愈逻辑按错误的种类走。禁用时不写 cool_kind，故只清不设。
+            store.putState(s.copy(
+                disabled = disabled,
+                paused = if (disabled) false else s.paused,
+                cool_kind = if (!disabled && s.cool_until <= now()) "" else s.cool_kind,
+            ))
+        }
         store.saveState(sticky)
     }
 
@@ -829,7 +867,10 @@ class AccountPool(
      * 恢复后原有的冷却/熔断观测仍然有效，也无需重新登录。
      */
     fun setPaused(uid: String, paused: Boolean) {
-        store.putState(store.stateOf(uid).copy(paused = paused))
+        // 同 revive：读-改-写进 Store 临界区，否则并发 onError 写入的冷却会被旧快照覆盖。
+        store.withStateLock {
+            store.putState(store.stateOf(uid).copy(paused = paused))
+        }
         store.saveState(sticky)
         LogBus.log(
             if (paused) "pause uid=${uid.take(8)} 已暂停选号（不接新请求，状态与冷却保留）"
@@ -1010,6 +1051,15 @@ class AccountPool(
     // ---------- 健康判定 / 全冷却兜底（对齐 Go entry.healthyForModel / pickEarliestExpiryLocked） ----------
 
     /** 账号对指定模型是否可选：禁用 / 账号级冷却 / 该模型独立冷却 任一成立即不可选。 */
+    /**
+     * 某域对某模型的可接号数（健康 + 未模型冷却，不含在途占用）。
+     * 供裸模型名域选择（对齐上游 `Pool.CapacityForModel` 的口径：与选号同源的健康判据）。
+     */
+    fun capacityForModel(realm: String, model: String): Int =
+        store.auths().count { a ->
+            a.realm == realm && !credentialDead(a) && healthyForModel(a.uid, model)
+        }
+
     fun healthyForModel(uid: String, model: String): Boolean {
         val s = store.stateOf(uid)
         if (s.disabled || s.paused || cooling(s)) return false
