@@ -60,6 +60,9 @@
   （2026-12-16 拆包口径）；`X-Client-Version/Platform/Product` 三头两侧都发；移除客户端从不发的
   `X-Machine-ID/X-Session-ID`；`/v3/config` 用 RPC 三段 UA；签到族换浏览器全串 UA；
   桌面端上报指纹按域使用对应版本三元组
+- 配置审计（1.7.7）：删除 13 个上游 Go 面板遗留、本端从未读取的配置字段（如 `auth_dir`、
+  `state_file`、`chat_base`、`billing_base`、`client_version` 等），旧配置里的这些键由
+  `ignoreUnknownKeys` 自动忽略，导入不受影响
 - 签到语义：区分「已签到 / 处理中 / 失败」——`处理中` 不记签到时刻（否则当天不会再补签），
   由巡检补签自然重试；批量签到日志也不再把它算成成功
 - 凭证健康度：账号状态由**统一派生**（池状态 + 凭证到期时间）—— 访问令牌过期显示「凭证过期」、

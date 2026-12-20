@@ -4,19 +4,19 @@ import kotlinx.serialization.Serializable
 import androidx.compose.runtime.Immutable
 
 /**
- * 网关配置，字段名与上游 config.json 完全一致（snake_case），
- * 保证 1:1 读写兼容。默认值取自 config.example.json。
+ * 网关配置，字段名与上游 config.json 一致（snake_case），默认值取自 config.example.json。
  *
  * 兼容性约定：**只增字段、不改语义、不动旧字段名**。旧版本写出的 config.json
- * 缺少新字段时由 kotlinx.serialization 的默认值补齐，因此升级不丢配置。
+ * 缺少新字段时由 kotlinx.serialization 的默认值补齐，因此升级不丢配置；
+ * 反之（旧配置里多出已删除的键）由 `ignoreUnknownKeys` 忽略——1.7.7 审计删除了
+ * 一批上游 Go 面板遗留、本端从未读取的键（见 UpstreamCfg / GlobalCfg 注释），
+ * 导入旧配置不会因此失败。
  */
 @Serializable
 @Immutable
 data class GatewayConfig(
     val listen: String = ":7863",
     val api_key: String = "",
-    val auth_dir: String = "./auths",
-    val state_file: String = "./data/state.json",
     val panel: PanelCfg = PanelCfg(),
     val logging: LoggingCfg = LoggingCfg(),
     val cooldown: CooldownCfg = CooldownCfg(),
@@ -26,7 +26,6 @@ data class GatewayConfig(
     val upstream: UpstreamCfg = UpstreamCfg(),
     val features: FeaturesCfg = FeaturesCfg(),
     val prompt: PromptCfg = PromptCfg(),
-    val upstash: UpstashCfg = UpstashCfg(),
     val pool: PoolCfg = PoolCfg(),
     val session_sticky: SessionStickyCfg = SessionStickyCfg(),
     val ui: UiCfg = UiCfg(),
@@ -132,27 +131,27 @@ data class ScheduleCfg(
     val checkin_on_start: Boolean = true,
 )
 
+/**
+ * 国际版（global）开关。1.7.7 审计删除了从未读取的 `chat_base` / `billing_base`
+ * （两域域名由 Upstream 内常量决定），旧配置里的这两个键会被忽略。
+ */
 @Serializable
 @Immutable
 data class GlobalCfg(
     val enabled: Boolean = true,
-    val chat_base: String = "",
-    val billing_base: String = "",
 )
 
+/**
+ * 上游出站配置。1.7.7 审计删除了 7 个上游 Go 面板遗留、本端从未读取的字段
+ * （header/idle 超时、client_version、cli_version、client_name、device_token_file、
+ * passthrough_ip）：旧配置里的这些键由 `ignoreUnknownKeys` 自动忽略，不影响导入。
+ */
 @Serializable
 @Immutable
 data class UpstreamCfg(
     val timeout_seconds: Int = 120,
-    val header_timeout_seconds: Int = 120,
-    val idle_timeout_seconds: Int = 300,
     val user_agent: String = "",
-    val client_version: String = "",
-    val cli_version: String = "",
-    val client_name: String = "",
     val device_token: String = "",
-    val device_token_file: String = "",
-    val passthrough_ip: Boolean = false,
     /**
      * 减少首字延迟（TTFT）/ 提高上游前缀缓存命中：
      * 出站连接池复用 + 不做无谓的 body 重排（默认开）。
@@ -185,10 +184,6 @@ data class PromptCfg(val mode: String = "passthrough", val file: String = "")
 
 @Serializable
 @Immutable
-data class UpstashCfg(val url: String = "", val token: String = "")
-
-@Serializable
-@Immutable
 data class PoolCfg(
     // 默认值（1.4.9 调整）：单账号 5、global 池 7；两者在设置页的可调上限同为 20。
     val max_in_flight: Int = 5,
@@ -203,7 +198,6 @@ data class PoolCfg(
     val idle_weight_max: Double = 5.0,
     val prefer_expiring: Boolean = true,
     val expiring_soon: String = "168h",
-    val cost_explore_interval: String = "30m",
     /**
      * 积分保底：**当前仅展示**（`/status` 回显），未参与选号。
      *
