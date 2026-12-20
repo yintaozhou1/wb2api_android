@@ -580,12 +580,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val r = runCatching { Gateway.upstream.checkin(a) }
         val v = r.getOrNull()
         if (v != null) {
-            // 账号可用 → 解除冷却；但「处理中」不记签到时刻（见 isCheckinDone 注释）。
-            Gateway.pool.revive(uid)
+            // 签到成功**不等于**账号可服务：绝不能顺手 revive（那会把 11140 封禁号解禁、
+            // 把 6004 模型冷却清空、把 soft_streak 归零 —— 旧实现导致「签一次到就开始限流/被封号复活」）。
+            // 只有「确定完成」才记签到时刻（「处理中」不是终态，记了今天就不会再补签）。
             if (Gateway.upstream.isCheckinDone(v)) Gateway.pool.markCheckin(uid)
             when (v) {
                 "已签到" -> "今日已签到（无需重复）"
                 "处理中" -> "上游处理中，稍后由巡检自动补签"
+                "活动已结束" -> "上游签到活动已结束（未发签到请求）"
                 else -> "签到成功"
             }
         } else {
@@ -615,6 +617,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     when {
                         // 处理中：不记签到时刻，计入「待补签」而不是失败/成功。
                         v == "处理中" -> pending++
+                        v == "活动已结束" -> { skipped++ }
                         Gateway.upstream.isCheckinDone(v) -> {
                             Gateway.pool.markCheckin(a.uid)
                             if (v == "已签到") already++ else ok++

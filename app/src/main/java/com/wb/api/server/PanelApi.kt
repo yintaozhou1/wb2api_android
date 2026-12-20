@@ -287,22 +287,20 @@ object PanelApi {
                     return
                 }
                 val r = runCatching { runBlocking { Gateway.upstream.checkin(a) } }
-                // 账号本身可用 → 解除冷却；但只有「确定完成」才记签到时刻
-                // （「处理中」不是终态，记了今天就不会再补签）。
+                // 签到成功**不**解除任何冷却/禁用（与 AppViewModel.checkin 同口径）：
+                // 只有「确定完成」才记签到时刻（「处理中」不是终态，记了今天就不会再补签）。
                 val v = r.getOrNull()
-                if (v != null) {
-                    Gateway.pool.revive(uid)
-                    if (Gateway.upstream.isCheckinDone(v)) Gateway.pool.markCheckin(uid)
-                }
+                if (v != null && Gateway.upstream.isCheckinDone(v)) Gateway.pool.markCheckin(uid)
                 val already = v == "已签到"
                 res.sendJson(200, buildJsonObject {
-                    put("ok", JsonPrimitive(v != null && v != "处理中"))
+                    put("ok", JsonPrimitive(v != null && v != "处理中" && v != "活动已结束"))
                     put("already", JsonPrimitive(already))
                     put("message", JsonPrimitive(
                         when {
                             v == null -> r.exceptionOrNull()?.message ?: "签到失败"
                             v == "已签到" -> "今日已签到"
                             v == "处理中" -> "上游处理中，稍后由巡检自动补签"
+                            v == "活动已结束" -> "上游签到活动已结束（未发签到请求）"
                             else -> "签到成功"
                         }
                     ))

@@ -869,7 +869,7 @@ fun AccountDetailScreen(v: AccountView?, vm: AppViewModel, onRemoved: () -> Unit
     val statusColor = status.color()
     val credState = v.credentialState(nowSec)
     val credLeft = CredentialHealth.remainingSec(v.access_expires_at, nowSec)
-    val checkedIn = v.last_checkin_at >= todayStartSec()
+    val checkedIn = v.last_checkin_at >= com.wb.api.scheduler.Scheduler.checkinDayStartSec()
     // 「复制登录凭证」= 敏感内容，统一走 SecretClipboard（会给 ClipDescription 打
     // EXTRA_IS_SENSITIVE，系统复制预览与输入法剪贴板面板都不显示 access_token 明文）。
     val ctx = LocalContext.current
@@ -1078,12 +1078,8 @@ fun AccountDetailScreen(v: AccountView?, vm: AppViewModel, onRemoved: () -> Unit
     }
 }
 
-private fun todayStartSec(): Long {
-    val c = java.util.Calendar.getInstance()
-    c.set(java.util.Calendar.HOUR_OF_DAY, 0); c.set(java.util.Calendar.MINUTE, 0)
-    c.set(java.util.Calendar.SECOND, 0); c.set(java.util.Calendar.MILLISECOND, 0)
-    return c.timeInMillis / 1000
-}
+// 签到日界已统一为 CST 04:00（Scheduler.checkinDayStartSec，与上游 nextHardReset 同源）；
+// 原本地 00:00 口径在 CST 00:00~04:00 会把「昨天已签到」误判为今日未签到（反复空发补签）。
 
 // ============================================================
 // 模型

@@ -33,6 +33,10 @@ object Scheduler {
     private var job: Job? = null
     private val ranToday = ConcurrentHashMap<String, String>() // key -> 幂等标记
     private var lastCheckinScanMs = 0L
+    /** 签到失败退避（uid -> 可重试时刻 ms），避免被限流/上游故障时每轮都重撞。 */
+    private val checkinBackoff = ConcurrentHashMap<String, Long>()
+    /** 今日已确认「签到活动已结束」的账号（uid -> yyyy-MM-dd），避免每轮重复查询。 */
+    private val activityClosedDay = ConcurrentHashMap<String, String>()
 
     fun start(scope: CoroutineScope) {
         if (job != null) return
@@ -53,13 +57,26 @@ object Scheduler {
 
     fun stop() { job?.cancel(); job = null }
 
-    private fun dayFmt() = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+    /** 幂等键用的日期：固定按 CST（GMT+8）计算，与上游签到日界同源。 */
+    private fun dayFmt(): String {
+        val f = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        f.timeZone = java.util.TimeZone.getTimeZone("GMT+8")
+        return f.format(Date())
+    }
 
-    private fun todayStartSec(): Long {
-        val c = Calendar.getInstance()
-        c.set(Calendar.HOUR_OF_DAY, 0); c.set(Calendar.MINUTE, 0)
-        c.set(Calendar.SECOND, 0); c.set(Calendar.MILLISECOND, 0)
-        return c.timeInMillis / 1000
+    /**
+     * 签到日界：CST 04:00（与 `Pool.nextHardReset` 同源）。
+     *
+     * 上游的「新的一天」从 CST 04:00 起算；原本地 00:00 口径在 CST 00:00~04:00 会把
+     * 「昨天已签到」误判为今日未签到（每轮都空发一次 POST），非 CST 时区更是整体偏移。
+     * UI（账号详情「今日已签到」）与调度共用这一份口径。
+     */
+    fun checkinDayStartSec(): Long {
+        val cal = Calendar.getInstance(java.util.TimeZone.getTimeZone("GMT+8"))
+        if (cal.get(Calendar.HOUR_OF_DAY) < 4) cal.add(Calendar.DAY_OF_MONTH, -1)
+        cal.set(Calendar.HOUR_OF_DAY, 4); cal.set(Calendar.MINUTE, 0)
+        cal.set(Calendar.SECOND, 0); cal.set(Calendar.MILLISECOND, 0)
+        return cal.timeInMillis / 1000
     }
 
     private fun tick(first: Boolean) {
@@ -76,8 +93,17 @@ object Scheduler {
         val s = cfg.schedule
 
         if (s.checkin_enabled) {
-            if (s.checkin_mode == "missed") missedCheckin(s, first)
-            else if (hour in s.checkin_hours) once("checkin", hour) { runBulk("签到") { checkinOne(it) } }
+            if (s.checkin_mode == "missed") {
+                missedCheckin(s, first)
+            } else {
+                if (hour in s.checkin_hours) once("checkin", hour) { runBulk("签到") { checkinOne(it) } }
+                // 定点模式也要「错过整点后补签」：手机被 Doze / 进程被杀 / 当时没运行导致
+                // 9 点或 21 点没跑到时，当天首次在排程时刻之后醒来就补签一次（每日一次）。
+                val hours = s.checkin_hours.sorted()
+                if (hours.isNotEmpty() && hour >= hours.first() && hour !in s.checkin_hours) {
+                    once("checkin-missed", 0) { catchUpCheckin() }
+                }
+            }
         }
 
         // 余额刷新（1.7.5）：**不在这里定时跑**。改为「请求后冷静期」事件驱动
@@ -147,23 +173,58 @@ object Scheduler {
         }
         lastCheckinScanMs = nowMs
 
-        val start = todayStartSec()
-        val pending = Gateway.store.auths().filter { a ->
-            // 企业号不在补签范围（上游不支持），否则会永远被算作「今日未签到」并反复空发请求。
-            if (a.isEnterprise) return@filter false
-            val st = Gateway.store.stateOf(a.uid)
-            !st.disabled && st.last_checkin_at < start
-        }
+        val pending = accountsDueCheckin()
         if (pending.isEmpty()) {
             LogBus.log("补签巡检：全部账号今日已签到")
             return
         }
         LogBus.log("补签巡检：${pending.size} 个账号今日未签到，开始自动补签")
-        pending.forEach { a ->
-            runCatching { runBlocking { checkinOne(a) } }
-                .onSuccess { LogBus.log("补签 ${a.nickname.ifBlank { a.uid.take(8) }}: $it") }
-                .onFailure { LogBus.log("补签 ${a.nickname.ifBlank { a.uid.take(8) }} 失败: ${it.message}") }
+        pending.forEach { a -> doCheckin(a) }
+    }
+
+    /** 定点模式错过排程后的补签（每日一次，由 once 保证）。 */
+    private fun catchUpCheckin() {
+        val pending = accountsDueCheckin()
+        if (pending.isEmpty()) return
+        LogBus.log("定点补签：${pending.size} 个账号今日未签到（错过排程整点），开始自动补签")
+        pending.forEach { a -> doCheckin(a) }
+    }
+
+    /**
+     * 「今天还没签到」的账号集合（巡检补签 / 定点补漏共用）：
+     *  - 跳过企业号（上游不支持）、禁用/暂停号、凭证死号（发了也 401）；
+     *  - 跳过今日已判定「活动结束」的号；
+     *  - 失败退避 3 小时（同一限制窗口内不每 30 分钟重撞一次）。
+     */
+    private fun accountsDueCheckin(): List<AuthEntry> {
+        val start = checkinDayStartSec()
+        val nowMs = System.currentTimeMillis()
+        val today = dayFmt()
+        return Gateway.store.auths().filter { a ->
+            if (a.isEnterprise) return@filter false
+            if (Gateway.pool.credentialDead(a)) return@filter false
+            if (activityClosedDay[a.uid] == today) return@filter false
+            if ((checkinBackoff[a.uid] ?: 0L) > nowMs) return@filter false
+            val st = Gateway.store.stateOf(a.uid)
+            !st.disabled && !st.paused && st.last_checkin_at < start
         }
+    }
+
+    private fun doCheckin(a: AuthEntry) {
+        val label = a.nickname.ifBlank { a.uid.take(8) }
+        runCatching { runBlocking { checkinOne(a) } }
+            .onSuccess { r ->
+                if (r == "活动已结束") {
+                    activityClosedDay[a.uid] = dayFmt()
+                    LogBus.log("补签 $label: 上游签到活动已结束，跳过（不发写请求）")
+                } else {
+                    LogBus.log("补签 $label: $r")
+                }
+            }
+            .onFailure {
+                checkinBackoff[a.uid] = System.currentTimeMillis() + 3 * 3600_000L
+                LogBus.log("补签 $label 失败: ${it.message}")
+            }
     }
 
     private fun once(name: String, hour: Int, block: () -> Unit) {
@@ -307,10 +368,15 @@ object Scheduler {
     }
 
     private fun runBulk(label: String, op: suspend (AuthEntry) -> Any?) {
-        val accounts = Gateway.store.auths()
+        // 禁用/暂停号不参与批量任务（企业号由 checkinOne 自行门控并返回说明文案）。
+        val accounts = Gateway.store.auths().filter { a ->
+            val st = Gateway.store.stateOf(a.uid)
+            !st.disabled && !st.paused
+        }
         if (accounts.isEmpty()) return
         var ok = 0
         var pending = 0
+        var closed = 0
         accounts.forEach { a ->
             runCatching { runBlocking { op(a) } }
                 .onSuccess { r ->
@@ -321,12 +387,16 @@ object Scheduler {
                     when {
                         text.isEmpty() || text == "ok" || text == "success" || text == "已签到" -> ok++
                         text.contains("处理中") -> pending++
+                        text == "活动已结束" -> closed++
                         else -> LogBus.log("$label ${a.nickname.take(6)}: $text")
                     }
                 }
                 .onFailure { LogBus.log("$label ${a.nickname.take(6)}: ${it.message}") }
         }
-        val extra = if (pending > 0) "（另有 $pending 个上游处理中，稍后自动重试）" else ""
+        val parts = ArrayList<String>()
+        if (pending > 0) parts.add("另有 $pending 个上游处理中，稍后自动重试")
+        if (closed > 0) parts.add("$closed 个签到活动已结束，跳过")
+        val extra = if (parts.isEmpty()) "" else "（" + parts.joinToString("；") + "）"
         LogBus.log("panel: $label 完成 $ok/${accounts.size} 个账号$extra")
     }
 }
