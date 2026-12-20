@@ -59,17 +59,46 @@ object ModelProbe {
         val totalMs: Long = 0,
         val detail: String = "",
         val account: String = "",
+        /** 终局失败（换账号也不会变）：模型不存在 / 请求级错误。 */
+        val fatal: Boolean = false,
+    )
+
+    /** 换账号也无意义的请求级错误（继续试别的号只会得到同一句）。 */
+    private val FATAL_KINDS = setOf(
+        ErrKind.MODEL_MISSING, ErrKind.BAD_PARAMS, ErrKind.CONTENT_BLOCKED,
+        ErrKind.PROMPT_TOO_LONG, ErrKind.IMAGE_INVALID, ErrKind.CHANNEL_BLOCK,
     )
 
     suspend fun probe(realm: String, model: String): Result = withContext(Dispatchers.IO) {
         val bare = model.removePrefix("cn:").removePrefix("global:").trim()
         if (bare.isBlank()) return@withContext Result(false, detail = "模型 id 为空")
+        // 多号尝试（最多 3 个）：单个号可能对该模型无权限(11158) / 限流 / 冷却，只试一个号
+        // 会把「这个号现在不行」误报成「模型不可用」。11102（模型不存在）等请求级错误是终局。
+        val tried = HashSet<String>()
+        var last: Result? = null
+        var attempts = 0
+        while (attempts < 3) {
+            val picked = Gateway.pool.pick(realm, bare, tried) ?: break
+            tried += picked.uid
+            attempts++
+            val r = probeOnce(realm, bare, picked)
+            if (r.ok || r.fatal) return@withContext r
+            last = r
+        }
+        last ?: run {
+            val waf = Gateway.pool.wafActive(realm)
+            val blocked = Gateway.pool.modelBlocked(bare, realm)
+            val detail = when {
+                waf -> "上游 WAF 封锁本机出口（约 60 秒后恢复）"
+                blocked.blocked -> "该模型当前所有账号都在冷却/限流（${blocked.count} 个）"
+                else -> "没有可用账号：该模型可能所有账号都在冷却，或账号已禁用/凭证失效"
+            }
+            Result(false, detail = detail)
+        }
+    }
 
-        val picked = Gateway.pool.pick(realm, bare)
-            ?: return@withContext Result(
-                false,
-                detail = "没有可用账号：该模型可能所有账号都在冷却，或账号已禁用/凭证失效",
-            )
+    private suspend fun probeOnce(realm: String, bare: String, picked: com.wb.api.model.AuthEntry): Result =
+        withContext(Dispatchers.IO) {
         // 临期先续（与真实请求同口径）；续不动就用手上的凭证直接试，让上游给出判词。
         val auth = CredentialService.renew(picked, 120) ?: picked
         val account = auth.nickname.ifBlank { auth.uid.take(8) }
@@ -110,6 +139,7 @@ object ModelProbe {
                         false, 0, ms,
                         describe(kind, r.code, text) + "（账号 $account）",
                         account,
+                        fatal = kind in FATAL_KINDS,
                     )
                 }
                 val stream = r.body?.byteStream()
@@ -140,6 +170,7 @@ object ModelProbe {
                                     false, 0, elapsed(t0),
                                     describe(kind, 0, raw) + "（账号 $account）",
                                     account,
+                                    fatal = kind in FATAL_KINDS,
                                 )
                             }
                             val finish = firstToken(el)
@@ -164,6 +195,7 @@ object ModelProbe {
                                         false, 0, elapsed(t0),
                                         describe(kind, 0, raw) + "（账号 $account）",
                                         account,
+                                        fatal = kind in FATAL_KINDS,
                                     )
                                 }
                             }
@@ -179,6 +211,7 @@ object ModelProbe {
                         false, 0, elapsed(t0),
                         describe(kind, 200, text) + "（账号 $account）",
                         account,
+                        fatal = kind in FATAL_KINDS,
                     )
                 }
                 Result(false, 0, elapsed(t0), "上游没有返回任何内容（流为空）（账号 $account）", account)

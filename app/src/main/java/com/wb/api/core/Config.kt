@@ -22,6 +22,7 @@ data class GatewayConfig(
     val cooldown: CooldownCfg = CooldownCfg(),
     val schedule: ScheduleCfg = ScheduleCfg(),
     val global: GlobalCfg = GlobalCfg(),
+    val models: ModelsCfg = ModelsCfg(),
     val upstream: UpstreamCfg = UpstreamCfg(),
     val features: FeaturesCfg = FeaturesCfg(),
     val prompt: PromptCfg = PromptCfg(),
@@ -157,6 +158,21 @@ data class UpstreamCfg(
      * 出站连接池复用 + 不做无谓的 body 重排（默认开）。
      */
     val low_latency: Boolean = true,
+)
+
+/**
+ * 模型目录 / 域路由偏好（对齐上游 `models.*`）。
+ *
+ * - `bare_realm`：客户端发**裸模型名**（没写 `cn:` / `global:` 前缀）时的域偏好：
+ *   - `"auto"`（默认）：两域目录都已知时，可接号数多者胜、平手取 cn；
+ *   - `"cn"`：始终走 cn（上游默认值）；
+ *   - `"global"`：global 目录确有该模型且有健康号时走 global，否则回落 cn。
+ *   显式前缀（`cn:` / `global:`）永远不被改写。
+ */
+@Serializable
+@Immutable
+data class ModelsCfg(
+    val bare_realm: String = "auto",
 )
 
 @Serializable

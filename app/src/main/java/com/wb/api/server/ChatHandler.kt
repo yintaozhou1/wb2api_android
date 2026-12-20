@@ -49,6 +49,10 @@ import java.io.InputStreamReader
 object ChatHandler {
     private const val MAX_ROTATE = 3
 
+    /** 11-128 / 11128「请求被拦截，请重新发送」的同账号同 body 重发预算（对齐上游 PR #358）。 */
+    private const val ADVISORY_RESEND_MAX = 2
+    private const val ADVISORY_RESEND_BASE_MS = 400L
+
     /**
      * 请求级**确定性**错误：同一 body 换任何账号结果都不变，立即透传上游原文并终止轮转
      * （对齐 Go fail-fast：仅 ErrBadParams / ErrPromptTooLong / ErrImageInvalid / ErrContentBlocked）。
@@ -130,11 +134,9 @@ object ChatHandler {
         // 本网关无法支持的请求形态（如 background:true、需要服务端任务存储）→ 明确 400，
         // 不静默降级成「看起来在跑其实什么都没做」。
         conv.reject?.let { res.sendError(400, it, "invalid_request_error"); return }
-        val clientModel = conv.chat["model"]?.primText() ?: ""
-        if (clientModel.isBlank()) {
-            res.sendError(400, "missing required parameter: 'model'", "invalid_request_error")
-            return
-        }
+        // 客户端省略 model 时与 chat 端点同口径：交给 runPipeline 按可用账号域回落 `auto`
+        // （原实现在 responses 端点单独回 400，同一客户端换端点行为不一致）。
+        val clientModel = conv.chat["model"]?.primText() ?: "" 
         val inputEmpty = when (val i = raw["input"]) {
             null -> true
             is JsonPrimitive -> i.content.isBlank()
@@ -159,8 +161,9 @@ object ChatHandler {
         } else conv.echo
         val allowedTools = Dsml.allowlistIfPresent(raw, String(req.body))
         runPipeline(req, res, conv.chat, stream) { r, resp, auth, model, realm, rq, reqId, start ->
-            if (stream) Responses.forwardStream(r, resp, auth.uid, clientModel, realm, model, reqId, start, conv.effort, echo, allowedTools)
-            else Responses.aggregate(r, resp, auth.uid, clientModel, realm, model, reqId, start, rq, conv.effort, echo, allowedTools)
+            val echoModel = clientModel.ifBlank { model }
+            if (stream) Responses.forwardStream(r, resp, auth.uid, echoModel, realm, model, reqId, start, conv.effort, echo, allowedTools)
+            else Responses.aggregate(r, resp, auth.uid, echoModel, realm, model, reqId, start, rq, conv.effort, echo, allowedTools)
         }
     }
 
@@ -188,13 +191,18 @@ object ChatHandler {
         // 会拿到 11102（1.7.5 起是请求级 400）—— 把一个无害的省略变成硬错误。
         // 域按「第一个可用账号」的 realm 选，避免只有 global 账号时落到 cn 域白失败。
         val modelRaw = chatBody["model"]?.primText()?.takeIf { it.isNotBlank() } ?: run {
-            val realm = Gateway.store.auths().firstOrNull { !Gateway.store.stateOf(it.uid).disabled }?.realm ?: "cn"
+            // 与选号同口径：跳过 disabled / paused / 凭证死号，避免把请求钉在一条不可用的域上。
+            val a = Gateway.store.auths().firstOrNull { a ->
+                val s = Gateway.store.stateOf(a.uid)
+                !s.disabled && !s.paused && !Gateway.pool.credentialDead(a)
+            } ?: Gateway.store.auths().firstOrNull()
+            val realm = a?.realm ?: "cn"
             "$realm:auto"
         }
         val (realm, model) = resolveModel(modelRaw)
         val cfg = Gateway.store.config
 
-        val prepared = Rewrite.prepare(
+        var prepared = Rewrite.prepare(
             chatBody,
             cfg.features.sanitize_blacklist_fingerprints,
             model,
@@ -204,7 +212,10 @@ object ChatHandler {
         )
 
         val conversationId = chatBody["conversation_id"]?.primText()?.takeIf { it.isNotBlank() }
-        val sessionKey = conversationId ?: Rewrite.deriveSessionKey(chatBody)
+        // 入站 X-BuddyHub-Session-ID 优先于内容派生键（上游 PR #356）：客户端显式声明
+        // 「同一个会话」后，上下文压缩导致 messages 变化也不会让会话键漂移。
+        val sessionKey = req.header("X-BuddyHub-Session-ID")?.trim()?.takeIf { it.isNotBlank() }
+            ?: conversationId ?: Rewrite.deriveSessionKey(chatBody)
         // 会话头族（渠道校验三件套，见 ConvIds 注释）：**轮转循环外生成一次**，
         // 循环内每次出站复用同一个轮级 ID —— 上游后台按 X-Conversation-Request-ID
         // 聚合「一次用户发送」，轮内换 ID 会让它在后台碎成多条。
@@ -244,8 +255,12 @@ object ChatHandler {
 
         try {
             var attempt = 0
+            // 11153 抢救用：插空 assistant 后用**同一个号**重试一次（不占轮转预算）。
+            var forcedUid: String? = null
+            var afterToolsFixed = false
             while (attempt < MAX_ROTATE) {
-                val auth = pickAccount(realm, model, sessionKey, tried)
+                val forcedAuth = forcedUid?.let { uid -> forcedUid = null; Gateway.store.getAuth(uid) }
+                val auth = forcedAuth ?: pickAccount(realm, model, sessionKey, tried)
                 if (auth == null) {
                     // 全池只是被 14003「模型繁忙」的短冷却挡住：先等一次（≤10s）再挑。
                     // 上游繁忙是间歇的，等几秒大概率就好；直接回 503 会让客户端几秒内
@@ -300,7 +315,7 @@ object ChatHandler {
                 try {
                     val outbound = Rewrite.finalize(prepared, auth.uid, sessionKey, conv.turnId)
                     if (attempt == 0) LogBus.log(outboundSummary(prepared, realm, model, auth.uid, stream))
-                    val resp = try {
+                    val firstResp = try {
                         runBlocking { Gateway.upstream.chat(live, outbound, req.clientIp, conv) }
                     } catch (e: Throwable) {
                         val why = e.message ?: e.javaClass.simpleName
@@ -309,10 +324,16 @@ object ChatHandler {
                         // 传输层失败只换号、不喂熔断（对齐 Go 网络抖动分支）：改喂连败降权，
                         // 否则上游网络一抖就会把健康账号熔断。
                         Gateway.pool.onTransportFailure(auth.uid, model, why)
-                        Gateway.pool.stickyUnbind(sessionKey ?: reqId)
+                        sessionKey?.let { Gateway.pool.stickyUnbind(it) }
                         LogBus.log("$realm|$model 出站传输异常 uid=${auth.uid.take(8)}: $why -> 换号")
                         null
                     }
+                    // 11-128 / 11128「请求被拦截，请重新发送」：先用**同一个账号、同一份 body**
+                    // 重发最多 2 次（400ms / 800ms，上游 PR #358）。旧实现一次拦截就把健康号
+                    // 软冷却 600s 并换号 —— 换号必撞同一堵墙，等于把一次抖动放大成整池停摆。
+                    val resp = if (firstResp != null && firstResp.code == 400) {
+                        resendAdvisoryIfNeeded(firstResp, live, outbound, req.clientIp, conv)
+                    } else firstResp
                     if (resp != null && resp.isSuccessful) {
                         // responder 内部（读流 / 解析 / 序列化）抛异常时必须**落在轮转语义里**：
                         // 原来这里没有 try，`bodyStreamOf` 抛出的「可分类上游异常」会直接冒到
@@ -342,7 +363,7 @@ object ChatHandler {
                             servedUid = auth.uid
                             httpOk = true
                             Gateway.pool.clearModelBlock(auth.uid, model)
-                            Gateway.pool.stickyBind(sessionKey ?: reqId, auth.uid)
+                            sessionKey?.let { Gateway.pool.stickyBind(it, auth.uid) }
                             return
                         }
                         // 首帧 error 帧里的**请求级**错误（参数非法 / 内容拦截 / 提示词过长 / 图片不合法）：
@@ -351,6 +372,13 @@ object ChatHandler {
                         if (!hop.sent && hop.errKind in failFastKinds) {
                             mapError(res, hop.errKind, hop.errBody, model, false, realm)
                             return
+                        }
+                        if (!hop.sent && hop.errKind == ErrKind.UPSTREAM_BUSY && Classify.isQueueWaiting(hop.errBody)) {
+                            val bodyRetry = Classify.parseQueueRetryAfter(hop.errBody)
+                            if (bodyRetry > 0) {
+                                mapError(res, hop.errKind, hop.errBody, model, false, realm)
+                                return
+                            }
                         }
                         // 失败但**尚未向客户端发送任何数据**（首帧前上游断流 / 首帧即 error 帧）：
                         // 这次尝试对客户端无痕，换号重试（SSE 发过字节后无法改状态码，故仅 sent=false 生效）。
@@ -363,7 +391,7 @@ object ChatHandler {
                             // 只有「真的 2xx」才算 HTTP 成功：responder 自己回的错误
                             // （answered=true，如 400 模型不存在 / 内容拦截）不能记成成功。
                             if (!hop.answered) httpOk = true
-                            Gateway.pool.stickyUnbind(sessionKey ?: reqId)
+                            sessionKey?.let { Gateway.pool.stickyUnbind(it) }
                             return
                         }
                         // 把这一跳的真实失败原因留到「轮转耗尽」时用：否则客户端只会看到
@@ -373,7 +401,7 @@ object ChatHandler {
                             lastBody = hop.errBody
                         }
                         LogBus.log("$realm|$model uid=${auth.uid.take(8)} 首帧前失败 -> 换号重试")
-                        Gateway.pool.stickyUnbind(sessionKey ?: reqId)
+                        sessionKey?.let { Gateway.pool.stickyUnbind(it) }
                         attempt++
                         if (attempt < MAX_ROTATE) Thread.sleep(backoff(attempt))
                         continue
@@ -381,9 +409,30 @@ object ChatHandler {
                     if (resp != null) {
                         val text = resp.body?.string().orEmpty()
                         val retryAfter = resp.header("Retry-After")?.trim()?.toLongOrNull() ?: 0L
+                        // 重发预算用尽仍是渠道校验拦截：直接 400 透传上游原文，
+                        // **不罚号、不换号、不解绑粘性**（上游 failKeepBinding 同口径）。
+                        if (resp.code == 400 && Classify.isAdvisoryBlock(text)) {
+                            LogBus.log(
+                                "$realm|$model uid=${auth.uid.take(8)} 渠道校验拦截（11-128/11128）同号重发 $ADVISORY_RESEND_MAX 次仍被拒 → 400 透传", 
+                            )
+                            mapError(res, ErrKind.CHANNEL_BLOCK, text, model, false, realm)
+                            return
+                        }
                         val kind = Classify.of(resp.code, text)
                         lastKind = kind; lastBody = text
-                        noteError(auth, kind, resp.code, model, text, retryAfter)
+                        // 11153「对话必须以 user 消息结尾」：先在「尾部 tool 结果与末尾 user」之间
+                        // 插一条空 assistant，再用同一个号重试一次（不占轮转预算、不罚号）。
+                        if (kind == ErrKind.BAD_PARAMS && !afterToolsFixed && Classify.isAfterToolsRefused(text)) {
+                            val fixed = Rewrite.insertAssistantAfterTools(prepared)
+                            if (fixed != null) {
+                                prepared = fixed
+                                afterToolsFixed = true
+                                forcedUid = auth.uid
+                                LogBus.log("$realm|$model uid=${auth.uid.take(8)} 11153 → 插入空 assistant 后同号重试一次")
+                                continue
+                            }
+                        }
+                        noteError(live, kind, resp.code, model, text, retryAfter)
                         // 请求级错误（参数非法 / 内容被拦 / 提示词过长 / 图片不合法）与账号无关：
                         // 换号必然同样被拒，而且**绝不能解绑会话粘性** —— 解绑后下一次请求会选到
                         // 另一个账号，上游前缀缓存全量 miss（「报错一次，缓存就再也不生效」，
@@ -407,7 +456,7 @@ object ChatHandler {
                         // 只有「确实要换号」才解绑：放到这里而不是上面，是为了让「6020 不换号」
                         // 这类分支保住会话粘性 —— 否则客户端 40s 后重试会换号，前缀缓存全量 miss，
                         // 与上一段注释的初衷自相矛盾。
-                        Gateway.pool.stickyUnbind(sessionKey ?: reqId)
+                        sessionKey?.let { Gateway.pool.stickyUnbind(it) }
                         LogBus.log("$realm|$model rotate uid=${auth.uid.take(8)} kind=$kind status=${resp.code} body=${text.safeTake(200).replace('\n', ' ')}")
                     }
                 } finally {
@@ -472,7 +521,76 @@ object ChatHandler {
     private fun resolveModel(raw: String): Pair<String, String> = when {
         raw.startsWith("global:") -> "global" to raw.substringAfter("global:")
         raw.startsWith("cn:") -> "cn" to raw.substringAfter("cn:")
-        else -> "cn" to raw
+        else -> bareRealmRoute(raw) to raw
+    }
+
+    /**
+     * 裸模型名的域选择（对齐上游 realmroute.go / `models.bare_realm`）。
+     *
+     * - `cn`（或未知值）：维持现状始终走 cn；
+     * - `global`：global 目录确有该模型且有可接号时走 global，否则回落 cn；
+     * - `auto`（默认）：两域目录都已知时按「可接号数」多者胜、平手取 cn —— 解决
+     *   「只有 global 账号 / 该模型只在 global 目录」时裸名请求被打到 cn 域必失败。
+     *
+     * 目录缓存未加载时不做目录过滤（只用可用号数比较），避免首个请求为路由去拉一次 /v3/config。
+     */
+    private fun bareRealmRoute(bare: String): String {
+        val cfg = Gateway.store.config
+        val pref = cfg.models.bare_realm.trim().lowercase()
+        if (pref != "global" && pref != "auto") return "cn"
+        if (!cfg.global.enabled) return "cn"
+        if (bare.isBlank() || bare == "auto") return "cn"
+        val known = ModelService.hasCache()
+        val capCN = if (!known || ModelService.cachedContains("cn", bare)) {
+            Gateway.pool.capacityForModel("cn", bare)
+        } else 0
+        val capGL = if (!known || ModelService.cachedContains("global", bare)) {
+            Gateway.pool.capacityForModel("global", bare)
+        } else 0
+        return if (pref == "global") {
+            if (capGL > 0) "global" else "cn"
+        } else {
+            if (capGL > capCN) "global" else "cn"
+        }
+    }
+
+    /** 行内帧是否带客户端可见产出（content / reasoning_content / tool_calls 任一非空）。 */
+    private fun frameHasClientOutput(el: JsonObject): Boolean {
+        val ch = (el["choices"] as? JsonArray)?.firstOrNull()?.objOrNull() ?: return false
+        val d = ch["delta"]?.objOrNull() ?: ch["message"]?.objOrNull() ?: return false
+        if (d["content"]?.primText()?.isNotEmpty() == true) return true
+        if (d["reasoning_content"]?.primText()?.isNotEmpty() == true) return true
+        return (d["tool_calls"] as? JsonArray)?.isNotEmpty() == true
+    }
+
+    /**
+     * 11-128 advisory 重发：仅「HTTP 400 + 渠道校验建议重发」形态，同账号同 body 最多重发 2 次
+     * （400ms / 800ms）。200/429/其它 4xx 一律原样返回（上游 PR #358）。
+     * 重发期间出现网络异常时返回 null（与首跳传输异常同语义，交给外层换号）。
+     */
+    private fun resendAdvisoryIfNeeded(
+        first: okhttp3.Response,
+        auth: AuthEntry,
+        outbound: String,
+        clientIp: String,
+        conv: ConvIds,
+    ): okhttp3.Response? {
+        var cur = first
+        var body = runCatching { cur.peekBody(8192).string() }.getOrDefault("")
+        var n = 0
+        while (n < ADVISORY_RESEND_MAX && cur.code == 400 && Classify.isAdvisoryBlock(body)) {
+            n++
+            runCatching { cur.close() }
+            Thread.sleep(ADVISORY_RESEND_BASE_MS * n)
+            val next = runCatching { runBlocking { Gateway.upstream.chat(auth, outbound, clientIp, conv) } }
+                .getOrNull() ?: run {
+                LogBus.log("| 11-128 advisory 第 $n 次重发传输异常 -> 换号")
+                return null
+            }
+            cur = next
+            body = runCatching { cur.peekBody(8192).string() }.getOrDefault("")
+        }
+        return cur
     }
 
     /**
@@ -722,6 +840,8 @@ object ChatHandler {
         // tool_call 的 name 收敛（与官方 OpenAI 流、Go stripToolCallNames 一致）：
         // 同一 index 只有首片保留 function.name，后续分片删除该键。
         val seenToolNames = HashSet<String>()
+        // 首段可见正文到达前暂存的帧（见下方「换号窗口延后」注释）。
+        val pendingOut = ArrayList<String>()
 
         fun beginOnce() {
             if (!started) {
@@ -767,6 +887,9 @@ object ChatHandler {
         fun emitCalls(calls: List<Dsml.Call>) {
             if (calls.isEmpty()) return
             beginOnce()
+            // 先补发开流前暂存的帧（role 等），保证帧序不乱（DSML 还原发生在正文帧处理途中）。
+            for (p in pendingOut) res.chunk(p)
+            pendingOut.clear()
             val base = maxToolIdx + 1 + markupCalls
             markupCalls += calls.size
             val delta = buildJsonObject { put("tool_calls", Dsml.streamToolCalls(calls, base)) }
@@ -810,7 +933,11 @@ object ChatHandler {
                 }
                 val payload = line.substring(5).trim()
                 if (payload == "[DONE]") {
-                    if (!started) beginOnce()
+                    if (!started) {
+                        beginOnce()
+                        for (p in pendingOut) res.chunk(p)
+                        pendingOut.clear()
+                    }
                     sawDone = true
                     break
                 }
@@ -836,7 +963,6 @@ object ChatHandler {
                                 errKind = kind, errStatus = 200, errBody = effectivePayload,
                             )
                         }
-                        beginOnce()
                     }
                     if (isErr) {
                         errFrame = effectivePayload
@@ -880,7 +1006,22 @@ object ChatHandler {
                     firstId = norm.first
                     // finish_reason 先扣住：若后面还还原出调用，要改写成 tool_calls 再下发。
                     val forwarded = if (ch?.get("finish_reason") != null) stripFinishReason(norm.second) else norm.second
-                    res.chunk("data: ${AppJson.encodeToString(JsonObject.serializer(), forwarded)}\n\n")
+                    val outText = "data: " + AppJson.encodeToString(JsonObject.serializer(), forwarded) + "\n\n"
+                    // 换号窗口延到「首段可见正文」（PR #366）：role-only / finish-only / usage-only
+                    // 帧不触发开流，先攒在 pendingOut 里。这样「role 帧后紧跟 6004 错误帧」也能
+                    // 零字节换号重试；遇到首段 content/reasoning/tool_calls 时一次性按原序补发。
+                    if (!started) {
+                        if (frameHasClientOutput(forwarded)) {
+                            beginOnce()
+                            for (p in pendingOut) res.chunk(p)
+                            pendingOut.clear()
+                            res.chunk(outText)
+                        } else {
+                            pendingOut.add(outText)
+                        }
+                    } else {
+                        res.chunk(outText)
+                    }
                 }
                 if (errAbort) break
             }
@@ -1047,13 +1188,14 @@ object ChatHandler {
             val kind = Classify.frame(ef)
             noteError(auth, kind, 200, model, ef)
             LogBus.log("| # $realm/$model uid=${auth.uid.take(8)} nonstream 上游 error 帧 kind=$kind payload=${ef.safeTake(200).replace('\n', ' ')}")
-            // 非流式路径拿到的上游 error 帧：这里不是「选号失败」，所以只按 kind 分类
-            // （selectionFailed = false 表示不要去做「全池模型级阻塞」判定）。
-            // 错误体**已经写回客户端** → 这里必须标记 sent=true：否则 runPipeline 会把它
-            // 当成「首帧前失败」而换号重发，但 Res 已发出字节（sendBytes 里 `if (sent) return`），
-            // 后续写入成为 no-op —— 最终「客户端拿到错误、网关却记为成功」并白白多打一次上游。
-            mapError(res, kind, ef, model, false, realm)
-            return Hop(ok = false, sent = true, errKind = kind, errBody = ef, answered = true)
+            // 上游 PR #366：HTTP 200 + 流内错误帧，只有**请求级**错误该直接透传；其余
+            // （6004/14003/11134/账号级/会话死）已完成罚号或冷却，返回 sent=false 让
+            // runPipeline 正常换号重试（旧实现一律写回客户端，等于一次抖动就报错给用户）。
+            if (kind in failFastKinds) {
+                mapError(res, kind, ef, model, false, realm)
+                return Hop(ok = false, sent = true, errKind = kind, errBody = ef, answered = true)
+            }
+            return Hop(ok = false, sent = false, errKind = kind, errBody = ef)
         }
 
         // 正文里的 <think:SUF> 拆回 thinking（issue #194）：这类标签是上游把思考串漏进
@@ -1350,7 +1492,7 @@ object ChatHandler {
             ErrKind.SESSION_DEAD -> 503 to "session_dead"
             // 渠道校验：这是**请求指纹**问题（首条 system / 会话头族 / UA），不是账号耗尽。
             // 停在默认的 503 no_healthy_account 会误导用户去查账号池（实测就发生过）。
-            ErrKind.CHANNEL_BLOCK -> 502 to "channel_verification_failed"
+            ErrKind.CHANNEL_BLOCK -> 400 to "channel_verification_blocked"
             // 11102/11158「这个模型用不了」：用 400 + 明确 code 讲清「不可重试，换个模型」。
             // 停在默认的 no_healthy_account 是「服务端过载」的语义，客户端会一直重试
             // （对齐上游 handler 的 ErrModelBlocked 分支与 issue #81）。
@@ -1377,6 +1519,14 @@ object ChatHandler {
             finalErrCode = "pool_busy"
             msg = "all accounts are busy with in-flight requests; retry after a short wait"
         }
+        // WAF realm 闸门（noteWaf）：pick 直接返回 null，lastKind 仍是 NONE —— 不显式识别
+        // 就会落回 no_healthy_account（甚至被下面的 modelBlocked 覆盖成 model_unavailable，
+        // 把「等 60 秒」误导成「换模型」）。
+        if (selectionFailed && noPick?.waf == true && finalErrCode == "no_healthy_account") {
+            finalCode = 503
+            finalErrCode = "waf_ip_blocked"
+            msg = "upstream WAF blocked this egress for ~60s; retry shortly"
+        }
         // hint 必须按**覆盖后**的 finalErrCode 分支：pool_busy 是上面才由 no_healthy_account
         // 改写出来的，用未覆盖的 errCode 判会让 pool_busy 分支恒不可达、客户端拿到的是
         // 「check /status」这种指向错误方向的提示。
@@ -1386,12 +1536,9 @@ object ChatHandler {
             finalErrCode == "no_healthy_account" ->
                 "no healthy account available in pool; check /status or retry later" +
                     (noPick?.let { " · pick{${it.compact}}" } ?: "")
-            finalErrCode == "channel_verification_failed" ->
-                "upstream channel check rejected this request shape (HTTP 400 code=11-128/11128 " +
-                    "\"request illegal\", displayTips: 这次调用没通过渠道校验). The account was " +
-                    "soft-cooled, not disabled; the same body is retried on other accounts. " +
-                    "Check that messages[0] exists and that the gateway is >= 1.6.5 " +
-                    "(session headers X-Conversation-* are required)"
+            finalErrCode == "channel_verification_blocked" ->
+                "upstream's channel check rejected this request (11-128/11128) even after " +
+                    "automatic resends; retry the turn — switching accounts will not help"
             else -> ""
         }
 
@@ -1402,7 +1549,7 @@ object ChatHandler {
         //   「有几个号被挡」和「最早什么时候解封」。
         // 只在「非 WAF 型失败」时判定模型级阻塞：WAF 封锁期内 pick 也会返回 null，
         // 那种情况必须保持 waf_ip_blocked 的语义，不能改写成 model_unavailable。
-        if (selectionFailed && kind != ErrKind.WAF_BLOCK && finalErrCode != "pool_busy") {
+        if (selectionFailed && kind != ErrKind.WAF_BLOCK && noPick?.waf != true && finalErrCode != "pool_busy") {
             val block = Gateway.pool.modelBlocked(model, realm)
             if (block.blocked && modelBlockAllQuota(block)) {
                 // ★ 全池该模型的锁**清一色是「用量配额」**（6004/6000：上游明说用量已超出

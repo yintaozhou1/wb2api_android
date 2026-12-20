@@ -26,6 +26,13 @@ object ModelService {
 
     fun listInfos(force: Boolean = false): List<ModelInfo> = cached(force)
 
+    /** 目录缓存里该域是否已知有该模型（裸名域路由用；缓存为空 = 未知 → 返回 false）。 */
+    fun cachedContains(realm: String, model: String): Boolean =
+        cache.any { it.realm == realm && it.model == model }
+
+    /** 目录缓存是否已填充（用于区分「目录未知」与「目录确无此模型」）。 */
+    fun hasCache(): Boolean = cache.isNotEmpty()
+
     /** 该模型的 supported_efforts（键为裸模型名），供出站 reasoning_effort 降级；无缓存则空。 */
     fun supportedEfforts(realm: String, model: String): Map<String, List<String>> {
         val mi = cache.firstOrNull { it.realm == realm && it.model == model } ?: return emptyMap()
@@ -75,10 +82,21 @@ object ModelService {
             val globalEnabled = Gateway.store.config.global.enabled
             val realms = if (globalEnabled) listOf("cn", "global") else listOf("cn")
             for (realm in realms) {
-                val auth = realmAccounts[realm]?.firstOrNull() ?: continue
-                runCatching {
-                    val raw = runBlocking { Gateway.upstream.fetchModels(realm, auth) }
-                    result += raw.mapNotNull { toModelInfo(it, realm) }
+                // 每域最多试 2 个号：只取第一个号时，一旦那个号凭证失效/被暂停，该域整段
+                // 模型从列表里消失（用户看到「模型没了」）。优先挑未禁用/未暂停的号。
+                val candidates = (realmAccounts[realm] ?: emptyList())
+                    .sortedBy { a ->
+                        val st = Gateway.store.stateOf(a.uid)
+                        if (st.disabled || st.paused) 1 else 0
+                    }
+                    .take(2)
+                for (auth in candidates) {
+                    val ok = runCatching {
+                        val raw = runBlocking { Gateway.upstream.fetchModels(realm, auth) }
+                        val mapped = raw.mapNotNull { toModelInfo(it, realm) }
+                        if (mapped.isNotEmpty()) result += mapped
+                    }.isSuccess
+                    if (ok) break
                 }
             }
             if (result.isNotEmpty()) {
