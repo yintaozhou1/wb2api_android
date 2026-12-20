@@ -14,6 +14,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -60,20 +61,15 @@ object Up {
     const val UA_IDE = "CodeBuddyIDE/4.12.0 CodeBuddy/4.12.0"
 
     /**
-     * 出站 WorkBuddy 客户端版本 —— 对齐上游 `headers.go`（2026-12-02 国际版 5.11.7 真机重采）：
-     * 国内版 **5.11.3**（endpoint www.workbuddy.cn）、国际版 **5.11.7**（www.workbuddy.ai）。
+     * 出站 WorkBuddy 客户端版本 —— 对齐上游 `headers.go`（2026-12-16 拆本机分发包重采）：
+     * 国内版 **5.13.1**（endpoint www.workbuddy.cn）、国际版 **5.12.5**（www.workbuddy.ai）。
      * 两版发版节奏不同，**必须按 realm 分开**：国际版用 CN 的版本号会与上游实际分发包对不上。
-     * 国际版旧值 5.9.4 是 2026-10-30 的分发包，已过期（UA 指纹与出站头族都会对不上）。
      */
-    const val DEFAULT_CLIENT_VERSION_CN = "5.11.3"
-    const val DEFAULT_CLIENT_VERSION_GLOBAL = "5.11.7"
-    /** 官方内置 CLI 版本（两版分发包同一值）。 */
+    const val DEFAULT_CLIENT_VERSION_CN = "5.13.1"
+    const val DEFAULT_CLIENT_VERSION_GLOBAL = "5.12.5"
     /**
-     * 官方 CLI 版本（2026-10-26 起为 2.176.0）：UA 的 `CLI/<v>` 段与登录链接的 version 同源。
-     *
-     * 上游注释：官方 CLI 把自身 package version 写进授权链接的 version，并以
-     * `?platform=CLI&version=` 打 console/auth/risk-context —— **版本串确实进风控判定**，
-     * 落后两个小版本时登录页会按旧客户端渲染并埋点。上游 CLI 日更，此常量跟 dist-tag latest 走。
+     * 官方 CLI 版本：UA 的 `CLI/<v>` 段与登录链接的 version 同源（版本串进风控判定）。
+     * 2026-12-16 两份分发包已分叉：CN 2.185.0 / 国际 2.181.0。
      */
     /** 按 realm 取生效的客户端版本。 */
     fun clientVersion(realm: String): String =
@@ -155,15 +151,16 @@ object Up {
 
     /**
      * 出站 UA 的 `CLI/<v>` 段：**随分发包走**，不是一个全局值。
-     *
-     * 上游 2026-12-02 拆包 + 真机抓包：CN 5.11.3 与国际 5.11.7 两个分发包内置的
-     * `@genie/agent-cli` **同为 2.176.0**（国际版旧值 2.165.0 已过期）。
-     * 保留按 realm 的函数形态，是为了日后两版再次分叉时只改这里。
+     * CN 5.13.1 内置 @genie/agent-cli 2.185.0；国际 5.12.5 内置 2.181.0（2026-12-16 拆包）。
      */
-    fun cliVersion(realm: String): String = "2.176.0"
+    const val DEFAULT_CLI_VERSION_CN = "2.185.0"
+    const val DEFAULT_CLI_VERSION_GLOBAL = "2.181.0"
 
-    // 桌面端 UA 不再保留独立常量：CN 5.11.3 与国际 5.11.7 两个版本都在用，且国际版的品牌段
-    // 是 workbuddy-ai（不是 WorkBuddy）——写死一个常量必然对一侧失真，统一走 [workBuddyUA]。
+    fun cliVersion(realm: String): String =
+        if (realm == "global") DEFAULT_CLI_VERSION_GLOBAL else DEFAULT_CLI_VERSION_CN
+
+    // 桌面端 UA 不再保留独立常量：两域版本与品牌段都不同（国际版是 workbuddy-ai），
+    // 写死一个常量必然对一侧失真，统一走 [workBuddyUA] / [rpcUA]。
     /** Web 端浏览器 UA（desktop.go:267）。 */
     const val UA_WEB = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"
     /** 小程序口径头值（tasks.go:35）。 */
@@ -224,6 +221,35 @@ object Up {
         val brand = if (realm == "global") "workbuddy-ai" else "WorkBuddy"
         return "WorkBuddy/$clientVersion $brand/$clientVersion CLI/$cliVersion"
     }
+
+    /**
+     * RPC 族三段 UA（`/v3/config` 与桌面 RPC 链路）：首段同样是品牌 slug。
+     * 2026-12-16 CN 5.13.1 / GL 5.12.5 动态抓包：/v3/config 已改为三段式并带 X-Requested-With。
+     */
+    fun rpcUA(realm: String): String {
+        val brand = if (realm == "global") "workbuddy-ai" else "WorkBuddy"
+        val ver = clientVersion(realm)
+        return "$brand/$ver $brand/$ver CLI/${cliVersion(realm)}"
+    }
+
+    /**
+     * 签到族（daily-checkin / checkin-activity-status）的浏览器全串 UA：
+     * 5.12.0 起客户端只给这两条路径换 UA（Chromium + WorkBuddy + Chrome/Electron）。
+     */
+    fun checkinUA(realm: String): String {
+        val ver = clientVersion(realm)
+        val brand = if (realm == "global") "WorkBuddyAI/$ver workbuddy-ai/$ver" else "WorkBuddy/$ver"
+        return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "$brand Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
+    }
+
+    /** 桌面端 /v2/report 指纹三元组（ideVersion / commit / releaseDate，按 realm 分档）。 */
+    fun desktopVersion(realm: String): String = if (realm == "global") "5.12.5" else "5.13.1"
+    fun desktopCommit(realm: String): String =
+        if (realm == "global") "fa32a818e8923b79bf4e17240ef9391f9ed128cb"
+        else "61cd03a9f38abd03b26b467a1606cd7ee9ebdf1b"
+    fun desktopReleaseDate(realm: String): Long =
+        if (realm == "global") 1797266420316L else 1796898248490L
 
     /** billing 域单段 UA（官方 banner 覆写形态，按 realm 取版本）。 */
     fun billingUA(realm: String = "cn", clientVersion: String = clientVersion(realm)): String =
@@ -484,12 +510,12 @@ class UpstreamClient(
     /**
      * 按端点族注入请求头（对齐 Go 的 CommonHeaders / BillingHeaders / ChatHeaders）：
      *  - 共用（REST 层）：Content-Type / Accept / X-CodeBuddy-Request:1 / Accept-Language /
-     *    X-User-Id / X-Machine-ID / X-Session-ID / Origin / Referer / 设备与域头
-     *  - models：同 REST 层（`/v3/config` 需要 Origin/Referer 与三段式 UA）
-     *  - billing：不加 Origin/Referer，UA 为单段 `WorkBuddy/<ver>`
-     *  - chat：**在共用头之上反而要删掉** Origin / Referer / Accept-Language /
-     *    X-Machine-ID / X-Session-ID / X-No-* —— 官方 chat 走 openai-node SDK，
-     *    这几个头客户端从不发，多发一个就是一处可判别特征（见下方 chat 分支）
+     *    X-User-Id / Origin / Referer / 设备与域头（**不含** X-Machine-ID / X-Session-ID：
+     *    上游 2026-12-16 已钉住客户端从不发这两个头）
+     *  - models：同 REST 层（`/v3/config` 用 RPC 三段 UA + X-Requested-With）
+     *  - billing：不加 Origin/Referer，UA 为单段 `WorkBuddy/<ver>`（签到族换浏览器全串）
+     *  - chat：**在共用头之上反而要删掉** Origin / Referer / Accept-Language / X-No-* ——
+     *    官方 chat 走 openai-node SDK，这几个头客户端从不发，多发一个就是一处可判别特征
      */
     private fun applyHeaders(
         b: Request.Builder,
@@ -529,8 +555,8 @@ class UpstreamClient(
             if (auth.access_token.isNotBlank()) b.header("Authorization", "Bearer ${auth.access_token}")
             if (auth.uid.isNotBlank()) {
                 b.header("X-User-Id", auth.uid)
-                b.header("X-Machine-ID", Up.stableId(auth.uid, "machine"))
-                b.header("X-Session-ID", Up.stableId(auth.uid, "session"))
+                // 客户端从不发 X-Machine-ID / X-Session-ID（上游 2026-12-16 bc595ff 钉住），
+                // 旧实现按 uid 派生的 36 hex 反而是一处可判别特征，已移除。
             }
             if (auth.enterprise_id.isNotBlank()) {
                 b.header("X-Enterprise-Id", auth.enterprise_id)
@@ -675,6 +701,12 @@ class UpstreamClient(
         val b = Request.Builder().url(url)
         if (method == "POST") b.post((body ?: "{}").toRequestBody(mediaJson)) else b.get()
         billingHeaders(b, realm, auth)
+        val barePath = url.substringBefore('?')
+        if (barePath.endsWith("/billing/meter/daily-checkin") ||
+            barePath.endsWith("/billing/meter/checkin-activity-status")
+        ) {
+            b.header("User-Agent", Up.checkinUA(realm))
+        }
         val r = http.newCall(b.build()).execute()
         return r.use { HttpResult(it.code, it.body?.string().orEmpty(), url) }
     }
@@ -1054,9 +1086,9 @@ class UpstreamClient(
         // 另外两路拿到的是同一份平台全量目录，只在主路口径缺失时作为兜底。
         val lite = Up.workBuddyUaLite(realm)
         val v3UAs = if (realm == "global") {
-            listOf(Up.workBuddyUA(realm), lite, Up.UA_IDE, Up.UA_CLI)
+            listOf(Up.rpcUA(realm), lite, Up.UA_IDE, Up.UA_CLI)
         } else {
-            listOf(Up.workBuddyUA(realm), lite, Up.UA_IDE)
+            listOf(Up.rpcUA(realm), lite, Up.UA_IDE)
         }
         val enterprisePaths = if (realm == "global") {
             listOf(Up.P_MODELS_BIZ2, Up.P_MODELS_BIZ)
@@ -1195,7 +1227,7 @@ class UpstreamClient(
                 if (auth.uid.isNotBlank()) b.header("X-User-Id", auth.uid)
                 b.header("X-Domain", v3Domain(auth))
                 b.header("X-Product", "SaaS")
-                b.header("User-Agent", Up.workBuddyUA(realm))
+                b.header("User-Agent", Up.rpcUA(realm))
                 val r = runCatching {
                     http.newCall(b.build()).execute().use { HttpResult(it.code, it.body?.string().orEmpty(), url) }
                 }.getOrElse { HttpResult(0, it.message ?: "network error", url) }
@@ -1336,13 +1368,34 @@ class UpstreamClient(
      *    照常抛异常交给上游错误分类决定冷却。
      */
     suspend fun checkin(auth: AuthEntry): String = withContext(Dispatchers.IO) {
+        // 先查活动状态（只读，失败 fail-open）：today_checked_in 才是权威事实（用户可能在
+        // 手机 / 官方客户端已签过）；活动能被证明已结束（active=false 且 end_time 已过）时
+        // 不再空发写请求（上游 10001 必拒）。其余含混形态照常签到（幂等错误兜底）。
+        val act = runCatching { checkinActivityStatus(auth) }.getOrNull()
+        if (act != null) {
+            if (act.today_checked_in) return@withContext "已签到"
+            if (isCheckinActivityClosed(act)) return@withContext "活动已结束"
+        }
         val paths = Up.meterPaths(auth.realm, Up.P_CHECKIN, Up.P_CHECKIN_ALT)
         var last = HttpResult(0, "", "")
         for (attempt in 0..3) {
             val r = billingCall(auth.realm, auth, "POST", paths, "{}")
             last = r
             val pending = isCheckinPending(r.text)
-            if (r.ok && !pending) return@withContext "ok"
+            if (r.ok) {
+                // HTTP 2xx 不等于业务成功：billing 域会以 200 + {"code":10001,"msg":...}
+                // 回业务错误（同 parseEnvelope 口径）。code 非 0 时按文案区分处理中/已签到，
+                // 其余按真失败抛出（否则会记 last_checkin_at，当天再也不补签）。
+                val biz = businessCodeOf(r.text)
+                if (biz == null || biz == 0.0) {
+                    if (!pending) return@withContext "ok"
+                } else if (!pending && !isCheckinAlready(r.text)) {
+                    throw UpstreamException(
+                        Classify.of(400, r.text), r.code,
+                        "biz code=$biz :: ${r.text.safeTake(160)}",
+                    )
+                }
+            }
             if (isCheckinAlready(r.text)) return@withContext "已签到"
             // 只有「处理中」值得立刻补打；其余失败（含真 429 限流）不在这里重试，
             // 交给上层冷却与巡检，避免把一次限流放大成 4 次请求。
@@ -1362,6 +1415,60 @@ class UpstreamClient(
      * 但它意味着今天的积分还没落账 —— 记了签到时刻，今天的补签就再也不会发生。
      */
     fun isCheckinDone(result: String): Boolean = result == "ok" || result == "已签到"
+
+    /** 签到活动状态（`GET/POST /billing/meter/checkin-activity-status`，只读）。 */
+    data class CheckinActivity(
+        val active: Boolean = true,
+        val today_checked_in: Boolean = false,
+        val end_time: String = "",
+        val streak_days: Long = 0,
+        val daily_credit: Long = 0,
+    )
+
+    /** 查询签到活动状态；失败返回 null（fail-open：照常签到）。 */
+    suspend fun checkinActivityStatus(auth: AuthEntry): CheckinActivity? = withContext(Dispatchers.IO) {
+        val paths = Up.meterPaths(auth.realm, "/v2/billing/meter/checkin-activity-status", "/billing/meter/checkin-activity-status")
+        val r = billingCall(auth.realm, auth, "POST", paths, "{}")
+        if (!r.ok) return@withContext null
+        val data = runCatching { parseEnvelope(r.text) }.getOrNull() ?: return@withContext null
+        CheckinActivity(
+            active = data["active"]?.primText()?.toBoolean() ?: true,
+            today_checked_in = data["today_checked_in"]?.primText()?.toBoolean() == true,
+            end_time = data["end_time"]?.primText() ?: "",
+            streak_days = data["streak_days"]?.primText()?.toLongOrNull() ?: 0,
+            daily_credit = data["daily_credit"]?.primText()?.toLongOrNull() ?: 0,
+        )
+    }
+
+    /**
+     * 签到活动是否「可证明已经结束」：active=false 且 end_time 能解析成时刻并早于现在。
+     * end_time 为空 / 在未来 / 解析失败一律 fail-open（照常签到）。
+     * end_time 是无时区墙钟（"yyyy-MM-dd HH:mm:ss" 或纯日期），按 CST（GMT+8）解读；
+     * 纯日期按「当天有效」算到 23:59:59。
+     */
+    private fun isCheckinActivityClosed(act: CheckinActivity, nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (act.active) return false
+        val end = act.end_time.trim()
+        if (end.isEmpty()) return false
+        val zone = java.time.ZoneId.of("GMT+8")
+        val endMs = runCatching {
+            java.time.LocalDateTime.parse(
+                end,
+                java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", java.util.Locale.US),
+            ).atZone(zone).toInstant().toEpochMilli()
+        }.getOrNull() ?: runCatching {
+            java.time.LocalDate.parse(end).plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() - 1000
+        }.getOrNull() ?: return false
+        return nowMs > endMs
+    }
+
+    /** billing 响应体的业务码（顶层 code / errCode；无则 null）。 */
+    private fun businessCodeOf(text: String): Double? {
+        val root = runCatching { AppJson.parseToJsonElement(text).objOrNull() }.getOrNull() ?: return null
+        val raw = (root["code"] ?: root["errCode"])?.primTextOrNull()?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        return raw.toDoubleOrNull() ?: 0.0
+    }
 
     /** 上游「签到请求处理中」判据（非终态）。 */
     private fun isCheckinPending(text: String): Boolean {
@@ -1831,11 +1938,11 @@ class UpstreamClient(
             put("timezone", JsonPrimitive("Asia/Shanghai")); put("reportDelay", JsonPrimitive(2000))
             put("userId", JsonPrimitive(auth.uid)); put("username", JsonPrimitive(auth.nickname))
             put("userNickname", JsonPrimitive(auth.nickname)); put("product", JsonPrimitive("SaaS"))
-            put("releaseDate", JsonPrimitive(1789036585355L))
-            put("commit", JsonPrimitive("5f9692923c93033111c51ad7b003eb80204a9b75"))
-            put("ideName", JsonPrimitive("WorkBuddy")); put("ideType", JsonPrimitive("WorkBuddy")); put("ideVersion", JsonPrimitive(Up.clientVersion(auth.realm)))
+            put("releaseDate", JsonPrimitive(Up.desktopReleaseDate(auth.realm)))
+            put("commit", JsonPrimitive(Up.desktopCommit(auth.realm)))
+            put("ideName", JsonPrimitive("WorkBuddy")); put("ideType", JsonPrimitive("WorkBuddy")); put("ideVersion", JsonPrimitive(Up.desktopVersion(auth.realm)))
             put("machineId", JsonPrimitive(Up.stableId(auth.uid, "machine"))); put("sessionId", JsonPrimitive(Up.stableId(auth.uid, "session")))
-            put("extName", JsonPrimitive("workbuddy-desktop")); put("extVersion", JsonPrimitive(Up.clientVersion(auth.realm)))
+            put("extName", JsonPrimitive("workbuddy-desktop")); put("extVersion", JsonPrimitive(Up.desktopVersion(auth.realm)))
             put("os", JsonPrimitive("win32")); put("arch", JsonPrimitive("x64")); put("osVersion", JsonPrimitive("10.0.26220"))
             put("cpuCores", JsonPrimitive(20)); put("memorySize", JsonPrimitive(24))
             put("timestamp", JsonPrimitive(now)); put("presentAt", JsonPrimitive(now))
@@ -2238,8 +2345,10 @@ object Classify {
         "insufficient credit", "quota exceeded", "余额不足", "额度不足", "积分不足",
     )
     private val softRateMarkers = listOf("rate limit", "rate-limiting", "too many requests", "限流", "请求过于频繁")
-    private val sessionDeadMarkers = listOf("12153", "session dead", "token expired", "invalid token", "登录过期")
-    private val accountFaultMarkers = listOf("11140", "request illegal", "14017", "trial not activated")
+    private val sessionDeadMarkers = listOf(
+        "offline user session not found", "session dead", "token expired", "invalid token", "登录过期",
+    )
+    private val accountFaultMarkers = listOf("request illegal", "trial not activated")
     private val contentBlockedMarkers = listOf(
         "风险", "违规内容", "content policy", "content_filter", "sensitive",
         // 11128 的另一种形态（新上游 client_test：{"code":11128,"msg":"blocked by security policy"}
@@ -2311,8 +2420,8 @@ object Classify {
         return codeMarker(lower.replace("\\", ""), "11158")
     }
 
-    private val promptTooLongMarkers = listOf("11115", "prompt is too long", "context length")
-    private val invalidImageMarkers = listOf("11133", "invalid image", "image format", "unsupported image", "图片格式")
+    private val promptTooLongMarkers = listOf("prompt is too long", "context length")
+    private val invalidImageMarkers = listOf("invalid image", "image format", "unsupported image", "图片格式")
     /** 请求体解析失败（HTTP 400 + `"code":11101` / "Unmarshal chat params failed"）→ 请求级确定性错误。 */
     /**
      * 请求级错误的**数值业务码**：一律用 [codeMarker] 结构化判定。
@@ -2375,6 +2484,45 @@ object Classify {
     }
 
     /**
+     * 11134「模型供应商暂时不可用」（上游 500 + code 11134 + retry_policy.retry_after）：
+     * 与账号健康无关（同一时段跨多个账号一起返回），归上游容量信号 → UPSTREAM_BUSY：
+     * 不罚号/不喂熔断、不轮转，末端 429 + Retry-After。落 SERVER 会把整片健康号打进熔断。
+     */
+    fun isProviderOverloaded(body: String): Boolean {
+        val b = body.lowercase().replace("\\", "")
+        return codeMarker(b, "11134")
+    }
+
+    /** 11153「对话必须以 user 消息结尾」判据（个别模型拒收「工具结果后直接跟 user」的历史）。 */
+    fun isAfterToolsRefused(body: String): Boolean =
+        Regex("(?i)must end with a user message|\"code\"\\s*:\\s*\"?11153(?:[^0-9]|$)").containsMatchIn(body)
+
+    /** 11133「模型供应商拒绝了请求参数」判据（请求级确定性错误）。 */
+    fun isModelParamInvalid(body: String): Boolean {
+        val b = body.lowercase().replace("\\", "")
+        if (codeMarker(b, "11133")) return true
+        return b.contains("model_param_invalid") || b.contains("model param invalid")
+    }
+
+    /**
+     * 裸 500：HTTP 500 且响应体里没有非零业务码（非 JSON 信封 / 无 code / code=0）。
+     * 网关/会话侧瞬时不可用，不是账号的错 —— 调用方只换号不罚号（上游 hub 5c004c91d）。
+     */
+    fun isBare500(status: Int, body: String): Boolean {
+        if (status != 500) return false
+        val root = runCatching { AppJson.parseToJsonElement(body) }.getOrNull() ?: return true
+        fun walk(e: JsonElement): Boolean = when (e) {
+            is JsonObject -> {
+                val c = e["code"]?.primTextOrNull()?.trim()
+                if (!c.isNullOrEmpty() && c != "0") true else e.values.any { walk(it) }
+            }
+            is JsonArray -> e.any { walk(it) }
+            else -> false
+        }
+        return !walk(root)
+    }
+
+    /**
      * 6020 / 6021 渠道级排队判据（`ErrKind.UPSTREAM_BUSY` 的唯一入口）。
      *
      * 任意状态码都认（防上游换状态码）；只认结构化 `"code":` 键，requestId 等字段
@@ -2408,10 +2556,10 @@ object Classify {
      */
     fun parseQueueRetryAfter(body: String): Long {
         if (body.isBlank()) return 0
-        val n = runCatching {
-            AppJson.parseToJsonElement(body).jsonObject["data"]?.objOrNull()
-                ?.get("retry_after")?.primText()?.toDoubleOrNull()
-        }.getOrNull() ?: return 0
+        val root = runCatching { AppJson.parseToJsonElement(body).objOrNull() }.getOrNull() ?: return 0
+        val n = root["data"]?.objOrNull()?.get("retry_after")?.primText()?.toDoubleOrNull()
+            ?: root["retry_policy"]?.objOrNull()?.get("retry_after")?.primText()?.toDoubleOrNull()
+            ?: return 0
         if (n <= 0) return 0
         // 防上游口径漂移时把天文数字带回来（调用方还会再按 Retry-After 上限夹一次）
         return n.coerceAtMost(3600.0).toLong()
@@ -2426,6 +2574,21 @@ object Classify {
      *    新上游 client_test 的 ErrContentBlocked 用例）—— 那属零动作，不该软冷却。
      * 两者同时成立才是「渠道校验」。
      */
+    /**
+     * 11-128 / 11128「请求被拦截，请重新发送」建议重发判据（对齐上游 PR #358 advisory.go）：
+     *  - msg 含「send it again / 重新发送 / 重新傳送」→ 任何形态都算；
+     *  - 或 code ∈ {11-128, 11128} 且 msg 含 request illegal / unapproved channel。
+     * 为什么不能只看 code：11128 也被上游内容审核复用（blocked by security policy），
+     * 那类拦截重发同一份只会再被拦一次，必须靠文案区分。
+     */
+    fun isAdvisoryBlock(body: String): Boolean {
+        val lower = body.lowercase()
+        if (lower.contains("send it again") || body.contains("重新发送") || body.contains("重新傳送")) return true
+        val b = lower.replace("\\", "")
+        if (!codeMarker(b, "11-128") && !codeMarker(b, "11128")) return false
+        return lower.contains("request illegal") || lower.contains("unapproved channel")
+    }
+
     fun isChannelBlock(body: String): Boolean {
         // 去掉反斜杠再判：SSE error 帧与网关 sendError 会把上游信封**再序列化一层**，
         // 于是 `"code":11128` 以 `\"code\":11128` 的形态出现（实测报文就是这样）。
@@ -2438,6 +2601,7 @@ object Classify {
 
     fun of(status: Int, body: String): ErrKind {
         val b = body.lowercase()
+        val bNoEsc = b.replace("\\", "")
         return when {
             // 0. 11102/14401「该模型 id 在上游不存在」→ **请求级**（上游 issue #280：
             //    换遍全池都是同一句，换号只是白打全池）。不罚号、不轮转、不写负缓存。
@@ -2455,26 +2619,36 @@ object Classify {
             // 0.55 6020/6021 渠道级排队：**先于模型繁忙与 429 兜底**（上游 client.go 同序）。
             // 按 SOFT_RATE 罚号会与全冷却兜底互相喂，把几秒排队放大成整段 429。
             isUpstreamBusy(body) -> ErrKind.UPSTREAM_BUSY
+            // 0.57 11134 模型供应商暂时不可用（500 + code 11134）：上游容量信号，不是账号故障。
+            // 不先判会落 SERVER → 连败把整片健康号打进熔断（上游 issue #188）。
+            isProviderOverloaded(body) -> ErrKind.UPSTREAM_BUSY
             // 0.6 14003 模型繁忙：**必须先于 429 兜底**，否则会被当成账号级限流
             // （soft_rate 600s 起），把间歇抖动放大成整分钟不可用（上游 issue #46）。
-            isModelBusy(body) -> ErrKind.MODEL_BUSY
+            // 只在 4xx/429 语境判：5xx 里的「busy」文案属服务端故障（应喂熔断）。
+            status in 400..499 && isModelBusy(body) -> ErrKind.MODEL_BUSY
             // 1. 402 计费余额耗尽
             status == 402 -> ErrKind.HARD_CREDIT
-            // 2. session 终态
-            sessionDeadMarkers.any { b.contains(it) } -> ErrKind.SESSION_DEAD
-            // 3. 账号级授权/配额故障（先于 429）
-            accountFaultMarkers.any { b.contains(it) } -> ErrKind.ACCOUNT_FAULT
-            // 4. 429 + 14018 = 积分耗尽
-            status == 429 && b.contains("14018") -> ErrKind.HARD_CREDIT
+            // 2. session 终态（12153 用结构化 codeMarker：requestId 是 32 位 hex，裸子串会撞）
+            codeMarker(bNoEsc, "12153") || sessionDeadMarkers.any { b.contains(it) } -> ErrKind.SESSION_DEAD
+            // 3. 账号级授权/配额故障（先于 429）；11140/14017 同样只认结构化业务码
+            codeMarker(bNoEsc, "11140") || codeMarker(bNoEsc, "14017") ||
+                accountFaultMarkers.any { b.contains(it) } -> ErrKind.ACCOUNT_FAULT
+            // 4. 429 + 14018 = 积分耗尽（只认结构化业务码）
+            status == 429 && codeMarker(bNoEsc, "14018") -> ErrKind.HARD_CREDIT
             // 5. 429 限流兜底
             status == 429 -> ErrKind.SOFT_RATE
             // 6. 非 429 的计费关键词
             hardMarkers.any { b.contains(it) } -> ErrKind.HARD_CREDIT
             // 7. 非 429 的限流文案
             softRateMarkers.any { b.contains(it) } -> ErrKind.SOFT_RATE
-            // 8. 请求级确定性错误
-            promptTooLongMarkers.any { b.contains(it) } -> ErrKind.PROMPT_TOO_LONG
-            invalidImageMarkers.any { b.contains(it) } -> ErrKind.IMAGE_INVALID
+            // 8. 请求级确定性错误（都要求结构化业务码或 4xx 语境，避免 hex 里的数字串误伤）
+            (status == 400 || status == 404 || status == 413) &&
+                (codeMarker(bNoEsc, "11115") || promptTooLongMarkers.any { b.contains(it) }) ->
+                ErrKind.PROMPT_TOO_LONG
+            status == 400 && (codeMarker(bNoEsc, "11135") || invalidImageMarkers.any { b.contains(it) }) ->
+                ErrKind.IMAGE_INVALID
+            status == 400 && isModelParamInvalid(body) -> ErrKind.BAD_PARAMS
+            isAfterToolsRefused(body) -> ErrKind.BAD_PARAMS
             contentBlockedMarkers.any { b.contains(it) } -> ErrKind.CONTENT_BLOCKED
             // 9. WAF 403（无业务信封）
             status == 403 && !body.contains("\"code\"") && !body.contains("\"msg\"") -> ErrKind.WAF_BLOCK

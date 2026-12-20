@@ -183,6 +183,28 @@ object Rewrite {
     }
 
     /**
+     * 11153「对话必须以 user 消息结尾」抢救（对齐上游 aftertools.go）：
+     * 在「尾部 tool 结果与末尾若干 user」之间插入一条空 assistant（`{role:assistant, content:""}`）。
+     * 只认「结尾是若干 user、其前紧邻一条 tool」的形态；其它形态返回 null（不改动）。
+     */
+    fun insertAssistantAfterTools(prepared: JsonObject): JsonObject? {
+        val obj = prepared.toPlainObject()
+        @Suppress("UNCHECKED_CAST")
+        val msgs = obj["messages"] as? MutableList<Any?> ?: return null
+        fun roleOf(m: Any?): String = ((m as? Map<*, *>)?.get("role") as? String)?.trim()?.lowercase().orEmpty()
+        var i = msgs.size - 1
+        while (i >= 0 && roleOf(msgs[i]) == "user") i--
+        if (i == msgs.size - 1 || i < 0) return null
+        if (roleOf(msgs[i]) != "tool") return null
+        val out = ArrayList<Any?>(msgs.size + 1)
+        out.addAll(msgs.subList(0, i + 1))
+        out.add(mapOf("role" to "assistant", "content" to ""))
+        out.addAll(msgs.subList(i + 1, msgs.size))
+        obj["messages"] = out
+        return obj.toJsonObject()
+    }
+
+    /**
      * 最终序列化：`messages[0]` 兜底成 system（渠道校验）+ 确定 `prompt_cache_key`
      * （费用与延迟优化）。
      *
